@@ -143,6 +143,11 @@ current source.
       show_source: false
       show_root_heading: true
 
+::: forecast_realtime.models.ar_p.ForecastARp
+    options:
+      show_source: false
+      show_root_heading: true
+
 ::: forecast_realtime.models.bridge_ols.ForecastBridgeOLS
     options:
       show_source: false
