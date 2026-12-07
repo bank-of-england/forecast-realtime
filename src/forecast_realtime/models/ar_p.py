@@ -11,7 +11,7 @@ _MIN_OBS_FOR_LAG_SELECTION = 8
 
 
 class ForecastARp(ForecastModel):
-    """Independent AR(p) models with Student-t errors, one per target variable.
+    """AR(p) model with Student-t error
 
     Each target is modelled on its own: y_t = c + φ₁ y_{t-1} + ... + φₚ y_{t-p} + ε_t
     with ε_t ~ t(0, σ², ν). Parameters are estimated by maximum likelihood
