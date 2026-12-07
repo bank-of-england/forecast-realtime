@@ -40,6 +40,12 @@ def test_fable_exports_resolve_via_lazy_public_api():
     assert models.RFableARIMA.__name__ == "RFableARIMA"
 
 
+def test_ar_p_public_export_is_available():
+    """ForecastARp has no optional dependency and resolves lazily."""
+    assert "ForecastARp" in models.__all__
+    assert models.ForecastARp.__name__ == "ForecastARp"
+
+
 def test_xgboost_public_export_is_available(xgboost_available):
     """XGBoost remains available as a public class."""
 

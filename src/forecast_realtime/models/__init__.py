@@ -11,6 +11,7 @@ _MODEL_SPECS = {
     "XGBoost": ("xg_boost", ("xgboost",), "xgboost"),
     "ForecastRlm": ("r_lm", (), None),
     "ForecastOLS": ("ols", (), None),
+    "ForecastARp": ("ar_p", (), None),
     "ForecastBridgeOLS": ("bridge_ols", (), None),
     "RFableModel": ("fable", (), None),
     "RFableETS": ("fable", (), None),
@@ -65,6 +66,7 @@ __all__ = [
     "ForecastMIDASCombo",
     "ForecastMultiMIDAS",
     "ForecastOLS",
+    "ForecastARp",
     "ForecastBridgeOLS",
 ]
 

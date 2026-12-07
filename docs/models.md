@@ -13,6 +13,7 @@ Install the extra for the model you use, for example `pip install
 | `ForecastOLS`, `ForecastRidge`, `ForecastLasso`, `ForecastElasticNet` | Linear models (shared `LinearRegression` base; support `scale`, recursive/direct strategy, `formula`) |
 | `RandomForest`, `XGBoost` | Tree models (shared `TreeRegression` base; support `standardise`, `formula`, recursive/direct strategy) |
 | `ForecastBVAR` | Bayesian VAR with conditional forecasting |
+| `ForecastARp` | Independent univariate AR(p) per target with Student-t errors, lag chosen by BIC (`max_lag` 1 or 2); ignores `X` |
 | `ForecastMIDAS`, `ForecastMultiMIDAS`, `ForecastMIDASCombo` | Mixed-frequency (MIDAS) models |
 | `ForecastRlm` | Wrapper for an R-based `lm()` model |
 
