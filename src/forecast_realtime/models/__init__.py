@@ -12,6 +12,7 @@ _MODEL_SPECS = {
     "ForecastRlm": ("r_lm", (), None),
     "ForecastOLS": ("ols", (), None),
     "ForecastARp": ("ar_p", (), None),
+    "ForecastRandomWalk": ("random_walk", (), None),
     "ForecastBridgeOLS": ("bridge_ols", (), None),
     "RFableModel": ("fable", (), None),
     "RFableETS": ("fable", (), None),
@@ -67,6 +68,7 @@ __all__ = [
     "ForecastMultiMIDAS",
     "ForecastOLS",
     "ForecastARp",
+    "ForecastRandomWalk",
     "ForecastBridgeOLS",
 ]
 
