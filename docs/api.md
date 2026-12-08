@@ -148,6 +148,11 @@ current source.
       show_source: false
       show_root_heading: true
 
+::: forecast_realtime.models.random_walk.ForecastRandomWalk
+    options:
+      show_source: false
+      show_root_heading: true
+
 ::: forecast_realtime.models.bridge_ols.ForecastBridgeOLS
     options:
       show_source: false
