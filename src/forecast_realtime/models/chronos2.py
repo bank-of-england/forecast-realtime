@@ -8,6 +8,12 @@ import pandas as pd
 from forecast_realtime.forecast_model import ForecastModel
 
 
+def _timestamps(frame):
+    if isinstance(frame.index, pd.PeriodIndex):
+        return frame.set_axis(frame.index.to_timestamp(how="end").normalize())
+    return frame
+
+
 @lru_cache(maxsize=4)
 def _load_forecaster(model_id, device):
     try:
@@ -28,7 +34,8 @@ class ForecastChronos2(ForecastModel):
     ``fit()`` stores the history and loads the checkpoint without fine-tuning.
     Chronos-2 receives all target columns as one multivariate series. It uses
     the history of every fitted predictor, even if its future values are
-    unknown. Pass known future predictor values as ``X`` to ``forecast()``.
+    unknown. It encodes categorical and boolean predictors natively. Pass
+    known future predictor values as ``X`` to ``forecast()``.
 
     Point forecasts are medians. The backend interpolates requested quantiles;
     probabilities outside its trained grid are clipped to the grid endpoints.
@@ -73,11 +80,9 @@ class ForecastChronos2(ForecastModel):
     ):
         if kwargs:
             raise TypeError(f"Unexpected forecast options: {sorted(kwargs)}")
+        columns = self.y.columns
         history = self.y if y is None else y
-        history = history.loc[:forecast_origin].reindex(columns=self.y.columns)
-        if isinstance(history.index, pd.PeriodIndex):
-            history = history.copy()
-            history.index = history.index.to_timestamp(how="end").normalize()
+        history = _timestamps(history.loc[:forecast_origin].reindex(columns=columns))
         dates = self._forecast_dates(forecast_origin, steps)
         design = self._fitted_model_configuration.design
         frequency = design.frequency
@@ -85,23 +90,23 @@ class ForecastChronos2(ForecastModel):
             frequency += "S" if design.month_start else "E"
         calendar = pd.date_range(history.index[0], forecast_origin, freq=frequency)
         history = history.reindex(calendar)
-        inputs = {"target": history.to_numpy(dtype=float, copy=True).T}
+        inputs = {"target": history.to_numpy(dtype=float, na_value=np.nan, copy=True).T}
         if self.X is not None:
-            if X is None:
-                X = self.X
-            if isinstance(X.index, pd.PeriodIndex):
-                X = X.copy()
-                X.index = X.index.to_timestamp(how="end").normalize()
-            covariates = X.reindex(index=calendar.append(dates), columns=self.X.columns)
-            inputs["past_covariates"] = {
-                name: covariates.loc[calendar, name].to_numpy(dtype=float, copy=True)
-                for name in self.X.columns
-            }
-            inputs["future_covariates"] = {
-                name: covariates.loc[dates, name].to_numpy(dtype=float, copy=True)
-                for name in self.X.columns
-                if covariates.loc[dates, name].notna().any()
-            }
+            regressors = _timestamps(self.X if X is None else X).reindex(
+                index=calendar.append(dates), columns=self.X.columns
+            )
+            known = regressors.loc[dates].notna().any()
+            numeric = self.X.select_dtypes(include="number").columns
+            past, future = {}, {}
+            for name, is_known in known.items():
+                # Chronos selects its categorical encoder by NumPy dtype.
+                values = regressors[name].to_numpy(
+                    dtype=float if name in numeric else object, na_value=np.nan, copy=True
+                )
+                past[name] = values[: len(history)]
+                if is_known:
+                    future[name] = values[len(history) :]
+            inputs.update(past_covariates=past, future_covariates=future)
         probabilities = [0.5] if quantiles is None else list(quantiles)
         backend = _load_forecaster(self.model_id, self.device)
         distributions, points = backend.predict_quantiles(
@@ -111,7 +116,7 @@ class ForecastChronos2(ForecastModel):
         if hasattr(values, "detach"):
             values = values.detach().cpu().numpy()
         values = np.asarray(values)
-        expected = (len(self.y.columns), steps)
+        expected = (len(columns), steps)
         if quantiles is not None:
             expected += (len(probabilities),)
         if values.shape != expected:
@@ -120,12 +125,11 @@ class ForecastChronos2(ForecastModel):
             )
         if quantiles is None:
             return values.T
-        values = values.transpose(1, 0, 2)
         return pd.DataFrame(
             {
-                "date": dates.repeat(len(self.y.columns) * len(probabilities)),
-                "variable": np.tile(np.repeat(self.y.columns, len(probabilities)), steps),
-                "quantile": np.tile(probabilities, steps * len(self.y.columns)),
-                "value": values.reshape(-1),
+                "date": dates.repeat(len(columns) * len(probabilities)),
+                "variable": np.tile(np.repeat(columns, len(probabilities)), steps),
+                "quantile": np.tile(probabilities, steps * len(columns)),
+                "value": values.transpose(1, 0, 2).reshape(-1),
             }
         )

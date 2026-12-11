@@ -83,9 +83,10 @@ bvar = ["bvar >= 0.3.1"]
 nowcast_midas = ["nowcast-midas>=0.0.2"]
 t0 = ["tfc-t0[torch]>=0.6.0"]
 chronos2 = ["chronos-forecasting>=2.3.0"]
-timesfm = ["timesfm[torch]>=3.0.2,<4"]
-tabicl = ["tabicl[forecast]>=2.2,<3"]
-tabpfn = ["tabpfn>=9.2,<10"]
+timesfm = ["timesfm[torch]>=3.0.2"]
+tabicl = ["tabicl[forecast]>=2.2"]
+# TabPFN 10.3.0 imports is_pandas_df, removed in scikit-learn 1.10.
+tabpfn = ["tabpfn>=9.2", "scikit-learn<1.10"]
 
 [build-system]
 requires = ["setuptools"]

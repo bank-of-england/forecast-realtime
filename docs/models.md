@@ -137,12 +137,35 @@ point = model.forecast(steps=3)
 interval = model.forecast(steps=3, quantiles=[0.1, 0.9])
 ```
 
-TabICLv2 and TabPFN forecast each target independently; the other four models
-forecast the targets jointly. To use known future predictors, pass their history
-as `X` to `fit()` and their future values as `X` to `forecast()`. TabICLv2 and
-TabPFN ignore predictors with no values in the forecast period. See the
-[API reference](api.md) for checkpoint options and each model's treatment of
-missing predictors.
+Pass predictor history as `X` to `fit()` and any known future values as `X` to
+`forecast()`. A column counts as known-future if it has a supplied or imputed
+value on at least one requested date. A zero counts; a value beyond the horizon
+does not. Leaving imputation off does not turn a predictor's history into a
+future path. A backend may still interpolate gaps in a supplied path.
+
+TabICLv2 returns the upstream mean; the other five wrappers return medians.
+The comparisons below use local inference with the same checkpoint, device,
+history and future inputs. TabPFN reproduces the time-series pipeline's
+features locally because the upstream pipeline requires pandas 2.
+
+| Model | Targets | Predictor with no value in the horizon | Upstream details |
+|---|---|---|---|
+| [TabICLv2](https://github.com/soda-inria/tabicl/blob/v2.2.0/src/tabicl/forecast/_forecaster.py) | Independent | History only | Point forecasts use the backend's default mean. The 2.2.0 time-series pipeline accepts numeric and boolean predictors, not raw string labels. |
+| [TabPFN-TS](https://github.com/PriorLabs/tabpfn-time-series/blob/v1.4.0/README.md) | Independent | History only | The local TabPFN regressor uses the 1.4 time features. Only numeric and boolean predictors with a known future value get lag 1, a seasonal lag, and a seasonal trailing mean. |
+| [Chronos-2](https://github.com/amazon-science/chronos-forecasting/blob/v2.3.2/src/chronos/chronos2/pipeline.py) | Joint | History only | The backend encodes categorical predictors and returns the median as its point forecast. |
+| [Timestral](https://github.com/mistralai/timestral/blob/a534bdbd244d64f3d9d743f46c7bf6fc330ed4ff/README.md) | Joint | History only | Numeric and categorical predictors use separate native inputs. Covariate support depends on the checkpoint. The backend default clips forecasts at zero for targets with non-negative history; pass `clip_nonnegative=False` to turn this off. |
+| [T0](https://github.com/theforecastingcompany/tfc-t0/blob/v0.6.0/README.md) | Joint | History only | Takes numeric and boolean predictors. As the README describes, predictors known only over the past join the targets in the context. Point forecasts are the median of a call with the default quantile levels. Uses native prediction defaults, not the optional settings used for the published gamma scores. |
+| [TimesFM 3](https://github.com/google-research/timesfm/blob/v3.0.2/README.md) | Joint | History only | The PyTorch backend takes numeric and boolean predictors and interpolates missing values internally. The checkpoint produces nine deciles. |
+
+For Chronos-2 and Timestral, use a pandas categorical dtype for numeric labels
+that represent categories rather than measurements. String and boolean columns
+already take the categorical path. With one target, both backends target-encode
+categories. With several targets, they use category codes as numbers. Chronos-2
+numbers the labels present in the history. Timestral uses 0 and 1 for boolean
+predictors and respects the declared order of a pandas categorical. A
+missing label is its own category, except with several targets in Timestral,
+which treats it as a missing value. See the [API reference](api.md) for
+checkpoint options and quantile ranges.
 
 ## Models in other languages
 

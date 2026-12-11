@@ -2,11 +2,14 @@
 
 Set FORECAST_REALTIME_PRETRAINED=1 to test full checkpoints. The tabular tests
 can download public checkpoints if they are not cached.
+Set FORECAST_REALTIME_TABPFN_REFERENCE_PYTHON to a Python interpreter with
+tabpfn-time-series 1.4.0 and pandas 2 to compare its pipeline with the pandas 3 adapter.
 Run those tests with ``pytest -n auto --dist loadgroup -k pretrained``.
 """
 
 import gc
 import os
+import subprocess
 import sys
 from dataclasses import replace
 from functools import lru_cache
@@ -179,7 +182,6 @@ def test_tabicl_model_id(monkeypatch, targets, tmp_path):
         targets
     )
     factory.assert_called_once_with(
-        point_estimate="median",
         tabicl_config={"device": "cpu", "checkpoint_version": name},
     )
 
@@ -188,9 +190,7 @@ def test_tabicl_model_id(monkeypatch, targets, tmp_path):
         model_class(model_id=path).fit(targets)
     path.touch()
     model_class(model_id=path).fit(targets)
-    factory.assert_called_with(
-        point_estimate="median", tabicl_config={"device": "cpu", "model_path": path}
-    )
+    factory.assert_called_with(tabicl_config={"device": "cpu", "model_path": path})
 
 
 @pytest.mark.parametrize(
@@ -223,8 +223,10 @@ def test_tabicl_known_covariates_and_quantiles(monkeypatch, targets):
             "item_id",
             "target",
             "covariate_0",
+            "covariate_1",
         }
         assert context_df.timestamp.max() == targets.index[-1]
+        assert context_df["covariate_1"].eq(1.0).all()
         assert set(future_df.columns) == {"timestamp", "item_id", "covariate_0"}
         assert future_df["covariate_0"].tolist() == [8, 8, 9, 9]
         index = pd.MultiIndex.from_frame(future_df[["item_id", "timestamp"]])
@@ -239,9 +241,7 @@ def test_tabicl_known_covariates_and_quantiles(monkeypatch, targets):
     result = model.forecast(steps=2, X=regressors, quantiles=[0.1, 0.9])
     assert result["value"].tolist() == [0, 10, 1, 11, 2, 12, 3, 13]
     assert result["quantile"].tolist() == [0.1, 0.9] * 4
-    factory.assert_called_once_with(
-        point_estimate="median", tabicl_config={"device": "cpu"}
-    )
+    factory.assert_called_once_with(tabicl_config={"device": "cpu"})
 
 
 def test_tabpfn_direct_forecasts(monkeypatch, targets):
@@ -263,11 +263,12 @@ def test_tabpfn_direct_forecasts(monkeypatch, targets):
 
         def predict(self, features, *, output_type, quantiles):
             assert output_type == "main"
-            assert features.shape == (2, 46)
+            assert features.shape == (2, 47)
             np.testing.assert_equal(features[:, 0], [8, 9])
-            np.testing.assert_equal(features[:, 1], [7, 8])
-            np.testing.assert_equal(features[:, 2], [np.nan, np.nan])
-            assert np.isfinite(features[:, 4:]).all()
+            np.testing.assert_equal(features[:, 1], [np.nan, np.nan])
+            np.testing.assert_equal(features[:, 2], [7, 8])
+            np.testing.assert_equal(features[:, 3], [np.nan, np.nan])
+            assert np.isfinite(features[:, 5:]).all()
             return {
                 "median": self.last + np.array([1, 2]),
                 "quantiles": [
@@ -288,6 +289,7 @@ def test_tabpfn_direct_forecasts(monkeypatch, targets):
     for (features, values), name in zip(calls, list(targets) * 2, strict=True):
         np.testing.assert_equal(values, targets[name].to_numpy())
         np.testing.assert_equal(features[:, 0], np.arange(len(targets)))
+        np.testing.assert_equal(features[:, 1], np.ones(len(targets)))
     assert point["value"].tolist() == [8, 18, 9, 19]
     assert result["date"].tolist() == dates[-2:].repeat(4).tolist()
     assert result["variable"].tolist() == ["first", "first", "second", "second"] * 2
@@ -317,19 +319,36 @@ def test_tabpfn_time_features():
     np.testing.assert_equal(flat[:, 18:], 0)
 
 
+@pytest.mark.parametrize("frequency", ["D", "B"])
+def test_tabpfn_gapped_daily_covariate_features(frequency):
+    from forecast_realtime.models.tabpfn import _covariate_window, _feature_matrix
+
+    dates = pd.date_range("2020-01-01", periods=20, freq=frequency)
+    predictors = pd.DataFrame({"signal": np.arange(20.0)}, index=dates)
+    target = predictors["signal"].iloc[:-2].drop(dates[14])
+    window = _covariate_window([target.index.append(dates[-2:])])
+    features = _feature_matrix(target, dates[-2:], predictors, window)
+    observed = predictors["signal"].drop(dates[14])
+    np.testing.assert_array_equal(features[-2:, 2], observed.shift(7).iloc[-2:])
+    np.testing.assert_allclose(features[-2:, 3], observed.rolling(7).mean().iloc[-2:])
+
+
 @pytest.mark.xdist_group(name="pretrained_foundation")
-@pytest.mark.parametrize("with_predictors", [False, True])
-def test_pretrained_tabpfn_ts_14_parity(with_predictors):
+@pytest.mark.parametrize("public_name", ["ForecastTabICLv2", "ForecastTabPFN"])
+@pytest.mark.parametrize("predictor_case", ["none", "past-only", "mixed"])
+def test_pretrained_tabular_pipeline_parity(public_name, predictor_case, tmp_path):
     if os.environ.get("FORECAST_REALTIME_PRETRAINED") != "1":
         pytest.skip("Set FORECAST_REALTIME_PRETRAINED=1 to compare real checkpoints.")
-    reference = pytest.importorskip("tabpfn_time_series")
     dates = pd.date_range("2018-01-31", periods=64, freq="ME")
     position = np.arange(len(dates))
     signal = np.cos(position / 3)
     values = np.sin(2 * np.pi * position / 12) + 0.3 * signal
     values[15] = np.nan
     target = pd.DataFrame({"series": values[:-4]}, index=dates[:-4])
-    predictors = pd.DataFrame({"known": signal}, index=dates) if with_predictors else None
+    predictors = pd.DataFrame(
+        {"signal": signal, "flag": position % 3 == 0, "past_only": position},
+        index=dates,
+    )
     context = pd.DataFrame(
         {
             "item_id": "series",
@@ -338,26 +357,52 @@ def test_pretrained_tabpfn_ts_14_parity(with_predictors):
         }
     )
     future = pd.DataFrame({"item_id": "series", "timestamp": dates[-4:]})
-    if with_predictors:
-        context["covariate_0"] = signal[:-4]
-        future["covariate_0"] = signal[-4:]
-    config = {
-        "device": "cpu",
-        "model_path": "tabpfn-v2-regressor.ckpt",
-        "n_estimators": 1,
-        "random_state": 42,
-    }
+    known = ["signal", "flag"] if predictor_case == "mixed" else []
+    predictors.loc[dates[-2], "signal"] = np.nan
+    history_X = predictors.loc[target.index] if predictor_case != "none" else None
+    if history_X is not None:
+        context = context.join(history_X, on="timestamp")
+    future = future.join(predictors[known], on="timestamp")
+    config = {"device": "cpu", "n_estimators": 1, "random_state": 42}
     levels = [0.1, 0.5, 0.9]
-    pipeline = reference.TabPFNTSPipeline(
-        tabpfn_mode=reference.TabPFNMode.LOCAL, tabpfn_model_config=config
-    )
-    expected = pipeline.predict_df(context_df=context, future_df=future, quantiles=levels)
+    if public_name == "ForecastTabICLv2":
+        from tabicl import TabICLForecaster
+
+        pipeline = TabICLForecaster(tabicl_config=config)
+        expected = pipeline.predict_df(
+            context_df=context, future_df=future, quantiles=levels
+        )
+    else:
+        config["model_path"] = "tabpfn-v2-regressor.ckpt"
+        # Upstream imports pandas 2 internals; don't downgrade the wrapper's pandas.
+        context.to_parquet(tmp_path / "context.parquet", index=False)
+        future.to_parquet(tmp_path / "future.parquet", index=False)
+        subprocess.run(
+            [
+                os.environ.get(
+                    "FORECAST_REALTIME_TABPFN_REFERENCE_PYTHON", sys.executable
+                ),
+                "-I",
+                "-c",
+                "import pandas as pd\n"
+                "from tabpfn_time_series import TabPFNTSPipeline\n"
+                f"pipeline = TabPFNTSPipeline(tabpfn_model_config={config!r})\n"
+                "result = pipeline.predict_df(pd.read_parquet('context.parquet'), "
+                f"future_df=pd.read_parquet('future.parquet'), quantiles={levels!r})\n"
+                "result.rename(columns=str).to_parquet('expected.parquet')",
+            ],
+            cwd=tmp_path,
+            check=True,
+        )
+        expected = pd.read_parquet(tmp_path / "expected.parquet")
     expected.columns = expected.columns.map(str)
-    model = rt.models.ForecastTabPFN(estimator_kwargs=config).fit(
-        target, X=None if predictors is None else predictors.loc[target.index]
+    model = getattr(rt.models, public_name)(estimator_kwargs=config).fit(
+        target, X=history_X
     )
-    point = model.forecast(steps=4, X=predictors)
-    intervals = model.forecast(steps=4, X=predictors, quantiles=levels)
+    future_X = predictors.loc[dates[-4:], known] if known else None
+    point = model.forecast(steps=4, X=future_X)
+    intervals = model.forecast(steps=4, X=future_X, quantiles=levels)
+    assert point["date"].tolist() == expected.index.get_level_values("timestamp").tolist()
     np.testing.assert_allclose(point["value"], expected["target"], atol=1e-6)
     np.testing.assert_allclose(
         intervals["value"], expected[list(map(str, levels))].to_numpy().ravel(), atol=1e-6
@@ -712,29 +757,130 @@ def test_new_foundation_covariate_roles(model_class, future_known, targets, monk
         )
 
 
-def test_timestral_mixed_covariate_roles(targets, monkeypatch):
+@pytest.mark.parametrize("model_class", [ForecastTimestral, ForecastChronos2])
+def test_mixed_numeric_and_categorical_covariate_roles(model_class, targets, monkeypatch):
+    point = np.zeros((2, 2))
     backend = SimpleNamespace(
-        forecast=Mock(return_value=SimpleNamespace(median=np.zeros((1, 2, 2))))
+        forecast=Mock(return_value=SimpleNamespace(median=point[None])),
+        predict_quantiles=Mock(return_value=([point[..., None]], [point])),
     )
-    monkeypatch.setattr(
-        "forecast_realtime.models.timestral._load_forecaster", lambda *args: backend
-    )
+    monkeypatch.setattr(f"{model_class.__module__}._load_forecaster", lambda *_: backend)
     regressors = pd.DataFrame(
-        {"past": np.arange(8.0), "known": np.arange(8.0) + 10}, index=targets.index
+        {
+            "past": pd.array(range(8), dtype="Int64"),
+            "known": np.arange(8.0) + 10,
+            "weather": ["dry", "wet"] * 4,
+            "flag": pd.array([True, False, None, True] * 2, dtype="boolean"),
+            "regime": pd.Categorical([20, 10] * 4),
+        },
+        index=targets.index,
     )
     future = pd.DataFrame(
-        {"known": [18.0, 19.0]},
+        {"known": [18.0, 19.0], "weather": ["snow", None]},
         index=pd.date_range(targets.index[-1], periods=3, freq="ME")[1:],
     )
-    model = ForecastTimestral().fit(targets, X=regressors)
+    model = model_class().fit(targets, X=regressors)
     model.forecast(steps=2, X=future)
+    if model_class is ForecastChronos2:
+        task = backend.predict_quantiles.call_args.kwargs["inputs"][0]
+        past, known = task["past_covariates"], task["future_covariates"]
+        assert set(known) == {"known", "weather"}
+        np.testing.assert_array_equal(past["past"], np.arange(8.0))
+        assert np.issubdtype(past["past"].dtype, np.number)
+        assert not np.issubdtype(past["regime"].dtype, np.number)
+        np.testing.assert_array_equal(past["regime"], [20, 10] * 4)
+        assert past["flag"][0] is True and pd.isna(past["flag"][2])
+        assert past["weather"].tolist() == ["dry", "wet"] * 4
+        assert known["weather"][0] == "snow" and pd.isna(known["weather"][1])
+        np.testing.assert_array_equal(known["known"], [18.0, 19.0])
+        return
     options = backend.forecast.call_args.kwargs
+    assert options["symmetric_averaging"] is True
+    assert options["clip_nonnegative"] is True
     np.testing.assert_array_equal(
         options["past_covariates"], np.arange(8.0)[None, None, :]
     )
     np.testing.assert_array_equal(
         options["known_covariates"], (np.arange(10.0) + 10)[None, None, :]
     )
+    # Codes are sorted, not first-seen: True is 1 even though it appears first.
+    np.testing.assert_array_equal(
+        options["categorical_past_covariates"],
+        [[[1, 0, np.nan, 1] * 2, [1, 0] * 4]],
+    )
+    np.testing.assert_array_equal(
+        options["categorical_known_covariates"], [[[0, 1] * 4 + [2, np.nan]]]
+    )
+
+
+def test_timestral_native_options(targets, monkeypatch):
+    backend = SimpleNamespace(
+        forecast=Mock(return_value=SimpleNamespace(median=np.zeros((1, 2, 2))))
+    )
+    monkeypatch.setattr(
+        "forecast_realtime.models.timestral._load_forecaster", lambda *_: backend
+    )
+    model = ForecastTimestral(symmetric_averaging=False, clip_nonnegative=False)
+    model.fit(targets).forecast(steps=2)
+    options = backend.forecast.call_args.kwargs
+    assert options["symmetric_averaging"] is False
+    assert options["clip_nonnegative"] is False
+
+
+@pytest.mark.parametrize("with_future", [False, True], ids=["fitted-X", "future-X"])
+def test_timestral_keeps_declared_category_order(targets, monkeypatch, with_future):
+    backend = SimpleNamespace(
+        forecast=Mock(return_value=SimpleNamespace(median=np.zeros((1, 2, 2))))
+    )
+    monkeypatch.setattr(
+        "forecast_realtime.models.timestral._load_forecaster", lambda *_: backend
+    )
+    regime = pd.Categorical(["hi", "lo"] * 4, categories=["lo", "mid", "hi"])
+    flag = pd.array([True, None] * 4, dtype="boolean")
+    regressors = pd.DataFrame({"regime": regime, "flag": flag}, index=targets.index)
+    model = ForecastTimestral().fit(targets, X=regressors)
+    dates = pd.date_range(targets.index[-1], periods=3, freq="ME")[1:]
+    future = pd.DataFrame({"regime": ["mid", "new"], "flag": [False, True]}, index=dates)
+    model.forecast(steps=2, X=future if with_future else None)
+    options = backend.forecast.call_args.kwargs
+    if with_future:
+        # Forecast-time labels are plain strings; unseen ones follow fitted ones.
+        np.testing.assert_array_equal(
+            options["categorical_known_covariates"],
+            [[[2, 0] * 4 + [1, 3], [1, np.nan] * 4 + [0, 1]]],
+        )
+    else:
+        np.testing.assert_array_equal(
+            options["categorical_past_covariates"], [[[2, 0] * 4, [1, np.nan] * 4]]
+        )
+
+
+@pytest.mark.parametrize("local_model", [ForecastT0, ForecastTimesFM], indirect=True)
+def test_local_rejects_string_predictors(local_model, targets):
+    model, calls = local_model
+    regressors = pd.DataFrame({"weather": ["dry", "wet"] * 4}, index=targets.index)
+    with pytest.raises(TypeError, match="numeric or boolean predictors; 'weather'"):
+        model.fit(targets, X=regressors)
+    assert not calls
+
+
+@pytest.mark.parametrize("local_model", [ForecastT0, ForecastTimesFM], indirect=True)
+def test_local_nullable_predictors_become_nan(local_model, targets):
+    model, calls = local_model
+    dates = pd.date_range(targets.index[0], periods=10, freq="ME")
+    regressors = pd.DataFrame(
+        {
+            "flag": pd.array([True, False, None, True, False] * 2, dtype="boolean"),
+            "count": pd.array([1, None, 3, 4, 5] * 2, dtype="Int64"),
+        },
+        index=dates,
+    )
+    model.fit(targets, regressors.loc[targets.index])
+    model.forecast(steps=2, X=regressors.loc[dates[8:]])
+    _, options = calls[0]
+    covariates = options.get("known_covariates", options.get("future_covariates"))
+    expected = regressors.to_numpy(dtype=float, na_value=np.nan).T[None, ...]
+    np.testing.assert_array_equal(covariates, expected)
 
 
 def test_local_period_index(local_model):
@@ -851,6 +997,43 @@ def test_timestral_native_past_only_checkpoint(tiny_local_model, targets, monkey
     assert np.isfinite(result["value"]).all()
 
 
+@pytest.mark.parametrize("tiny_local_model", [ForecastT0], indirect=True)
+@pytest.mark.parametrize("with_future", [False, True], ids=["past-only", "mixed"])
+def test_t0_matches_readme_covariate_usage(tiny_local_model, targets, with_future):
+    model_class, backend, checkpoint = tiny_local_model
+    past = targets["second"].rename("past").copy()
+    past.iloc[2] = np.nan
+    predictors = past.to_frame()
+    future = known_path = None
+    # The fixture's max_horizon is 8, so the backend rolls its forecast forward.
+    steps = 9
+    if with_future:
+        predictors.insert(0, "known", targets["first"] + 20)
+        dates = pd.date_range(targets.index[-1], periods=steps + 2, freq="ME")[1:]
+        horizon = [np.nan, 0.0] + [np.nan] * (steps - 2)
+        future = pd.DataFrame(
+            {"known": [*horizon, 10.0], "past": [np.nan] * steps + [99.0]},
+            index=dates,
+        )
+        known_path = np.array([[[*predictors["known"], *horizon]]])
+    model = model_class(model_id=checkpoint).fit(targets, X=predictors)
+
+    # The README puts past-only covariates in the context alongside the targets.
+    context = pd.concat([targets, past], axis=1).to_numpy().T[None, ...]
+    native = backend.predict(context, horizon=steps, future_covariates=known_path)
+    point = model.forecast(steps=steps, X=future)
+    np.testing.assert_allclose(point["value"], native.median.numpy()[0, :2].T.reshape(-1))
+    levels = [0.1, 0.5, 0.9]
+    native = backend.predict(
+        context, horizon=steps, quantile_levels=levels, future_covariates=known_path
+    )
+    density = model.forecast(steps=steps, X=future, quantiles=levels)
+    np.testing.assert_allclose(
+        density["value"],
+        native.quantiles.numpy()[0, :2].transpose(1, 0, 2).reshape(-1),
+    )
+
+
 @pytest.mark.filterwarnings("error:The given NumPy array is not writable:UserWarning")
 def test_local_real_backend_inference(tiny_local_model, targets):
     model_class, backend, checkpoint = tiny_local_model
@@ -882,11 +1065,9 @@ def test_local_real_backend_inference(tiny_local_model, targets):
                     context, prediction_length=steps, known_covariates=covariates
                 )
             else:
+                options = {} if quantiles is False else {"quantile_levels": probabilities}
                 prediction = backend.predict(
-                    context,
-                    horizon=steps,
-                    quantile_levels=(0.5,) if quantiles is False else probabilities,
-                    future_covariates=covariates,
+                    context, horizon=steps, future_covariates=covariates, **options
                 )
             values = prediction.median if quantiles is False else prediction.quantiles
             expected = values.detach().cpu().numpy()[0]
@@ -995,7 +1176,55 @@ def tiny_new_foundation_model(request, tmp_path):
 def test_new_foundation_native_backend_parity(
     tiny_new_foundation_model, targets, n_targets, future_known
 ):
-    model_class, backend, checkpoint = tiny_new_foundation_model
+    _assert_chronos_timesfm_parity(
+        *tiny_new_foundation_model, targets, n_targets, future_known
+    )
+
+
+@pytest.mark.xdist_group(name="pretrained_foundation")
+@pytest.mark.parametrize(
+    "model_class, model_id, revision",
+    [
+        (
+            ForecastChronos2,
+            "autogluon/chronos-2-small",
+            "ddec01313e50b6bc58ebaa92ede81bc24a3d9f9a",
+        ),
+        (
+            ForecastTimesFM,
+            "google/timesfm-3.0-pytorch",
+            "43046b85ec22d584a13f8098c2ed39c889e129c2",
+        ),
+    ],
+)
+def test_pretrained_chronos_timesfm_parity(
+    model_class, model_id, revision, pretrained_data
+):
+    if os.environ.get("FORECAST_REALTIME_PRETRAINED") != "1":
+        pytest.skip("Set FORECAST_REALTIME_PRETRAINED=1 to test cached full checkpoints.")
+    from huggingface_hub import snapshot_download
+
+    checkpoint = snapshot_download(model_id, revision=revision, local_files_only=True)
+    if model_class is ForecastChronos2:
+        from chronos import Chronos2Pipeline
+
+        backend = Chronos2Pipeline.from_pretrained(checkpoint, device_map="cpu")
+    else:
+        from timesfm3 import TimesFM3Forecaster
+
+        backend = TimesFM3Forecaster.from_pretrained(checkpoint, device="cpu")
+    try:
+        for future_known in (False, True):
+            _assert_chronos_timesfm_parity(
+                model_class, backend, checkpoint, pretrained_data, 2, future_known
+            )
+    finally:
+        sys.modules[model_class.__module__]._load_forecaster.cache_clear()
+
+
+def _assert_chronos_timesfm_parity(
+    model_class, backend, checkpoint, targets, n_targets, future_known
+):
     history = targets.iloc[:, :n_targets].copy()
     history.iloc[2, 0] = np.nan
     history = history.drop(history.index[3])
@@ -1280,11 +1509,9 @@ def _assert_pretrained_parity(
                 context, prediction_length=steps, known_covariates=covariates
             )
         else:
+            options = {} if probabilities is False else {"quantile_levels": probabilities}
             native = backend.predict(
-                context,
-                horizon=steps,
-                quantile_levels=(0.5,) if probabilities is False else probabilities,
-                future_covariates=covariates,
+                context, horizon=steps, future_covariates=covariates, **options
             )
         if probabilities is False:
             expected = native.median.detach().cpu().numpy()[0].T

@@ -54,7 +54,12 @@ def _covariate_window(calendars):
             return 12
         if 89 <= days <= 92:
             return 4
-        offset = pd.tseries.frequencies.to_offset(step)
+        # pandas 3 treats a one-day timedelta as 24 hours, not a calendar day.
+        offset = (
+            pd.offsets.Day(int(days))
+            if days.is_integer()
+            else pd.tseries.frequencies.to_offset(step)
+        )
     name = offset.rule_code.split("-")[0].upper()
     cycles = {"MIN": 1440, "H": 24, "D": 7, "B": 7, "ME": 12, "MS": 12}
     return max(4, round(cycles.get(name, 4) / offset.n))
@@ -66,9 +71,10 @@ def _feature_matrix(target, dates, predictors, window):
     position = np.arange(len(calendar))
     blocks = []
     if predictors is not None:
-        known = predictors.reindex(calendar)
-        blocks.append(known.to_numpy(na_value=np.nan))
-        numeric = known.select_dtypes(include=["number", "bool"]).astype(float)
+        paths = predictors.reindex(calendar)
+        blocks.append(paths.to_numpy(na_value=np.nan))
+        numeric = paths.select_dtypes(include=["number", "bool"])
+        numeric = numeric.loc[:, numeric.loc[dates].notna().any()].astype(float)
         if len(numeric.columns):
             blocks.extend(
                 features.to_numpy(dtype=np.float32)
@@ -110,7 +116,8 @@ class ForecastTabPFN(ForecastModel):
     the whole horizon in one call. It returns medians by default. To request
     an 80% prediction interval, pass ``quantiles=[0.1, 0.9]`` to ``forecast()``.
     Supply predictor history as ``X`` at fit time and known future values as
-    ``X`` at forecast time. Predictors with no values in the horizon are ignored.
+    ``X`` at forecast time. Predictors with no values in the horizon retain
+    their history, but do not generate lag or rolling-mean features.
     The adapter builds the default TabPFN-TS 1.4 time and known-predictor features
     locally; it does not require the time-series pipeline or the hosted client.
 
@@ -195,12 +202,9 @@ class ForecastTabPFN(ForecastModel):
         dates = self._forecast_dates(forecast_origin, steps)
         predictors = None
         if self.X is not None:
-            regressors = _timestamps(self.X if X is None else X).reindex(
+            predictors = _timestamps(self.X if X is None else X).reindex(
                 columns=self.X.columns
             )
-            horizon = regressors.reindex(dates).dropna(axis=1, how="all")
-            if len(horizon.columns):
-                predictors = regressors[horizon.columns]
 
         targets = [
             (series.dropna() if series.count() > 1 else series.fillna(0)).tail(

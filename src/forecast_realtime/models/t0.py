@@ -8,6 +8,27 @@ import pandas as pd
 from forecast_realtime.forecast_model import ForecastModel
 
 
+def _timestamps(frame):
+    if isinstance(frame.index, pd.PeriodIndex):
+        return frame.set_axis(frame.index.to_timestamp(how="end").normalize())
+    return frame
+
+
+def _numeric_rows(predictors):
+    try:
+        return predictors.to_numpy(dtype=float, na_value=np.nan, copy=True).T
+    except (TypeError, ValueError):
+        for name, column in predictors.items():
+            try:
+                column.to_numpy(dtype=float, na_value=np.nan)
+            except (TypeError, ValueError) as error:
+                raise TypeError(
+                    f"t0 takes numeric or boolean predictors; "
+                    f"{name!r} has {column.dtype} values."
+                ) from error
+        raise
+
+
 @lru_cache(maxsize=4)
 def _load_forecaster(model_id, device):
     try:
@@ -26,14 +47,20 @@ class ForecastT0(ForecastModel):
     """Forecast locally with pretrained t0 weights.
 
     ``fit()`` stores the history and loads the checkpoint without fine-tuning.
-    t0 forecasts target columns jointly. When you supply predictors, the
-    backend treats missing future values as zero. Pass known future values
-    as ``X`` to ``forecast()`` or use ``X_imputation`` if zero is inappropriate.
+    t0 forecasts target columns jointly. A predictor with a non-missing value on
+    a requested forecast date goes to the backend as a known-future covariate.
+    Supply those values as ``X`` to ``forecast()``. As the t0 README describes,
+    any other predictor joins the targets as an extra context variate. The
+    backend forecasts it with the targets, and the wrapper drops its forecast.
+    Predictors must be numeric or boolean.
 
-    Point forecasts are medians. No API key is required.
-    The backend predicts horizons jointly within each block and rolls longer
-    horizons forward using quantile-based prediction paths. The linear-model option
-    ``forecast_strategy`` is not supported; backend block recursion remains enabled.
+    Calls use the backend's default prediction settings. A point forecast is the
+    median of a call with the default quantile levels, 0.1, 0.5 and 0.9. No API
+    key is required. The backend predicts horizons jointly within each block and
+    rolls longer horizons forward along paths for the requested quantile levels.
+    Beyond one block, the median of a quantile request can therefore differ from
+    the point forecast. The linear-model option ``forecast_strategy`` is not
+    supported; backend block recursion remains enabled.
 
     Parameters
     ----------
@@ -72,6 +99,8 @@ class ForecastT0(ForecastModel):
     def _fit(self, y, X=None, **kwargs):
         if kwargs:
             raise TypeError(f"Unexpected fit options: {sorted(kwargs)}")
+        if X is not None:
+            _numeric_rows(X)
         _load_forecaster(self.model_id, self.device)
         return self
 
@@ -80,61 +109,60 @@ class ForecastT0(ForecastModel):
     ):
         if kwargs:
             raise TypeError(f"Unexpected forecast options: {sorted(kwargs)}")
+        columns = self.y.columns
         history = self.y if y is None else y
-        history = history.loc[:forecast_origin].reindex(columns=self.y.columns)
-        if isinstance(history.index, pd.PeriodIndex):
-            history = history.copy()
-            history.index = history.index.to_timestamp(how="end").normalize()
+        history = _timestamps(history.loc[:forecast_origin].reindex(columns=columns))
         dates = self._forecast_dates(forecast_origin, steps)
         design = self._fitted_model_configuration.design
         frequency = design.frequency
         if frequency in ("M", "Q"):
             frequency += "S" if design.month_start else "E"
         calendar = pd.date_range(history.index[0], forecast_origin, freq=frequency)
-        history = history.reindex(calendar)
-        context = history.to_numpy(dtype=float, copy=True).T[None, ...]
-        covariates = None
+        context = (
+            history.reindex(calendar).to_numpy(dtype=float, na_value=np.nan, copy=True).T
+        )
+        future = None
         if self.X is not None:
-            if X is None:
-                X = self.X
-            if isinstance(X.index, pd.PeriodIndex):
-                X = X.copy()
-                X.index = X.index.to_timestamp(how="end").normalize()
-            covariates = (
-                X.reindex(index=calendar.append(dates), columns=self.X.columns)
-                .to_numpy(dtype=float, copy=True)
-                .T[None, ...]
+            regressors = _timestamps(self.X if X is None else X).reindex(
+                index=calendar.append(dates), columns=self.X.columns
             )
+            known = regressors.loc[dates].notna().any()
+            past = _numeric_rows(regressors.loc[calendar, ~known])
+            context = np.concatenate([context, past])
+            if known.any():
+                future = _numeric_rows(regressors.loc[:, known])[None, ...]
+        options = {} if quantiles is None else {"quantile_levels": tuple(quantiles)}
         prediction = _load_forecaster(self.model_id, self.device).predict(
-            context,
-            horizon=steps,
-            quantile_levels=(0.5,) if quantiles is None else tuple(quantiles),
-            future_covariates=covariates,
+            context[None, ...], horizon=steps, future_covariates=future, **options
         )
         values = prediction.median if quantiles is None else prediction.quantiles
         if hasattr(values, "detach"):
             values = values.detach().cpu().numpy()
         values = np.asarray(values)
-        if quantiles is None:
-            return values[0].T
-        levels = np.asarray(prediction.quantile_levels, dtype=float)
-        expected = (1, len(self.y.columns), steps, len(levels))
+        expected = (1, len(context), steps)
+        if quantiles is not None:
+            levels = np.asarray(prediction.quantile_levels, dtype=float)
+            expected += (len(levels),)
         if values.shape != expected:
+            name = "forecasts" if quantiles is None else "quantiles"
             raise ValueError(
-                f"Backend quantiles have shape {values.shape}; expected {expected}."
+                f"Backend {name} have shape {values.shape}; expected {expected}."
             )
+        values = values[0, : len(columns)]
+        if quantiles is None:
+            return values.T
         selected = []
         for probability in quantiles:
             matches = np.flatnonzero(np.isclose(levels, probability, rtol=0, atol=1e-8))
             if len(matches) != 1:
                 raise ValueError(f"Backend does not provide quantile {probability}.")
             selected.append(int(matches[0]))
-        values = np.take(values[0], selected, axis=-1).transpose(1, 0, 2)
+        values = np.take(values, selected, axis=-1).transpose(1, 0, 2)
         return pd.DataFrame(
             {
-                "date": dates.repeat(len(self.y.columns) * len(quantiles)),
-                "variable": np.tile(np.repeat(self.y.columns, len(quantiles)), steps),
-                "quantile": np.tile(quantiles, steps * len(self.y.columns)),
+                "date": dates.repeat(len(columns) * len(quantiles)),
+                "variable": np.tile(np.repeat(columns, len(quantiles)), steps),
+                "quantile": np.tile(quantiles, steps * len(columns)),
                 "value": values.reshape(-1),
             }
         )

@@ -1,7 +1,7 @@
 """Local forecasting with TabICLv2."""
 
-import sys
 from contextvars import ContextVar
+from importlib import import_module
 from pathlib import Path
 
 import pandas as pd
@@ -32,10 +32,12 @@ class ForecastTabICLv2(ForecastModel):
 
     ``fit()`` prepares ``TabICLForecaster`` without fine-tuning its weights.
     ``forecast()`` uses the history through the forecast origin to predict the
-    whole horizon in one call. It returns medians by default or the requested
-    quantiles. Supply predictor history as ``X`` at fit time and known future
-    values as ``X`` at forecast time. Predictors with no values in the horizon
-    are ignored.
+    whole horizon in one call. Point forecasts are the backend's default mean;
+    quantile requests return the requested quantiles. Supply predictor history
+    as ``X`` at fit time and known future values as ``X`` at forecast time.
+    Predictors with no values in the horizon remain in the context. TabICL 2.2.0's
+    time-series forecaster requires predictors that can be converted to numbers;
+    it does not accept raw string labels.
 
     Parameters
     ----------
@@ -98,8 +100,13 @@ class ForecastTabICLv2(ForecastModel):
                 config["checkpoint_version"] = self.model_id
             else:
                 raise FileNotFoundError(f"TabICL checkpoint file not found: {path}")
-        self._backend = TabICLForecaster(point_estimate="median", tabicl_config=config)
-        dispatch = sys.modules.get("tabicl.forecast._dispatch")
+        self._backend = TabICLForecaster(tabicl_config=config)
+        # TabICL has no progress option. The wrapper only hides the bar inside
+        # forecast() calls with progressbar=False; other callers still see it.
+        try:
+            dispatch = import_module("tabicl.forecast._dispatch")
+        except ImportError:
+            dispatch = None
         if dispatch is not None and getattr(dispatch, "tqdm", None) is tqdm:
             dispatch.tqdm = _series_progress
         return self
@@ -121,12 +128,10 @@ class ForecastTabICLv2(ForecastModel):
             )
             horizon = regressors.reindex(dates).dropna(axis=1, how="all")
             names = {
-                name: f"covariate_{number}" for number, name in enumerate(horizon.columns)
+                name: f"covariate_{number}" for number, name in enumerate(regressors)
             }
             if names:
-                context = context.join(
-                    regressors[list(names)].rename(columns=names), on="timestamp"
-                )
+                context = context.join(regressors.rename(columns=names), on="timestamp")
                 future = future.join(horizon.rename(columns=names), on="timestamp")
 
         inferred = history.index.inferred_freq if len(history) >= 3 else None
@@ -142,7 +147,7 @@ class ForecastTabICLv2(ForecastModel):
         try:
             prediction = self._backend.predict_df(
                 context_df=context,
-                quantiles=[0.5] if quantiles is None else list(quantiles),
+                quantiles=None if quantiles is None else list(quantiles),
                 **options,
             ).reorder_levels(index.names)
         finally:
