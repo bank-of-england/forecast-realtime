@@ -437,7 +437,7 @@ def test_model_owned_policy_parallel_equals_sequential():
 
 
 def test_sequential_revisions_reconcile_to_revised_forecasts():
-    """A later vintage records both the new level and its forecast revision."""
+    """Revisions match changes by target date as horizons shift between vintages."""
     model = EchoAdditiveModel(
         label="revision",
         formula="target_a ~ driver",
@@ -465,19 +465,15 @@ def test_sequential_revisions_reconcile_to_revised_forecasts():
     levels = result.decompositions.query(
         "decomposition == 'level' and variable == 'target_a'"
     )
-    revised = (
-        levels.query("vintage_date == '2020-04-30'")
-        .groupby(["date", "forecast_horizon"])["contribution"]
-        .sum()
-    )
-    prior = levels.query("vintage_date == '2020-03-31'").set_index(
-        ["date", "forecast_horizon"]
-    )["contribution"]
-    revision = revision_totals
-    prior = prior.reindex(revised.index, fill_value=0.0)
-    np.testing.assert_allclose(
-        revised.sort_index().to_numpy(),
-        prior.add(revision, fill_value=0).reindex(revised.index).sort_index().to_numpy(),
+    level_totals = levels.groupby(["vintage_date", "date"])["contribution"].sum()
+    prior = level_totals.loc[pd.Timestamp("2020-03-31")]
+    revised = level_totals.loc[pd.Timestamp("2020-04-30")]
+    target_dates = pd.date_range("2020-03-31", periods=4, freq="ME").tolist()
+    assert prior.index.tolist() == target_dates[:-1]
+    assert revised.index.tolist() == target_dates[1:]
+    pd.testing.assert_series_equal(
+        revision_totals.droplevel("forecast_horizon"),
+        revised.sub(prior, fill_value=0.0),
     )
 
 

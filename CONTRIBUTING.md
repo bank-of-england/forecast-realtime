@@ -31,11 +31,11 @@ pre-commit install --hook-type commit-msg
 The hooks run:
 
 - Conventional Commit message checks for Release Please
-- Ruff linting
-- Ruff formatting checks, including Python blocks in Markdown
+- Ruff linting with automatic fixes
+- Ruff formatting, including Python blocks in Markdown
 - API documentation generation in `docs/api.md`
 - Notebook documentation freshness checks
-- NumPy-style docstring checks with `pydoclint`
+- Repository-wide NumPy docstring checks with `pydoclint --style=numpy .`
 - A Zensical documentation build
 - The full pytest suite in parallel
 
@@ -107,10 +107,10 @@ extension point.
 
 ## 4. Code
 
-The `main` branch holds released code and accepts changes only through pull requests. Start each change from the main repository's `dev` branch, then open a pull request from your fork back to `dev`. Changes can accumulate there until the maintainers are ready to release a new version of the package.
+Start each change from `upstream/dev`. Maintainers promote reviewed changes from `dev` to `main` by pull request.
 
 ```text
-issue -> fork -> branch from upstream/dev -> develop and test -> push to fork -> PR to dev -> automatic checks and review -> merge to dev
+issue -> fork -> branch from upstream/dev -> develop and test -> push to fork -> PR to dev -> automatic checks and review -> squash into dev
 ```
 
 Use branch names such as `feature/<issue>`, `fix/<issue>`, and `docs/<topic>`. Use [Conventional Commits](https://www.conventionalcommits.org/) for commit subjects; `fix:`, `feat:`, `deps:`, `docs:`, and `chore:` are the usual types.
@@ -121,6 +121,15 @@ Start a branch from the latest `dev`:
 git fetch upstream
 git switch -c fix/123-short-description upstream/dev
 ```
+
+If you keep a local `dev`, update it without merging:
+
+```bash
+git switch dev
+git pull --ff-only upstream dev
+```
+
+If `dev` has diverged, save uncommitted work and rename it as a backup before creating a fresh `dev` from `upstream/dev`.
 
 When the change is ready, add or update its tests and run:
 
@@ -134,22 +143,22 @@ After committing the changes, push the branch to your fork:
 git push -u origin fix/123-short-description
 ```
 
-Then open a pull request to the `dev` branch of the main repository.
-
 ## 5. Submit a pull request
 
-Opening a pull request to `dev` starts two workflows:
+Open a PR from your fork to `upstream/dev`. Two workflows run:
 
 - **Package quality** builds the package and checks the code, documentation, and tests; it must pass before the pull request can merge.
 - **Ecosystem** checks compatibility with the OPERA ecosystem packages; this check is optional.
 
-## For maintainers
+Use a Conventional Commit subject for your PR title. Maintainers squash topic PRs into `dev`, so start your next change on a fresh branch.
 
-### 6. Release a version
+## 6. How changes reach a release
 
-When the changes in `dev` are ready to ship, a maintainer opens a pull request from `dev` to `main`. This starts the package-quality and ecosystem workflows again.
+Maintainers merge `dev` into `main` without squashing so both branches keep the original commits.
 
-After the pull request merges, Release Please reads the new commits, updates the version and `CHANGELOG.md`, and opens a release pull request. Releases normally increment the patch version; to choose another version, add `Release-As: x.y.z` to the pull request message.
+After each push to `main`, GitHub Actions opens or reuses a `main` to `dev` PR if `dev` is missing commits. It enables auto-merge with a merge commit to preserve history. Failed required checks or merge conflicts keep the PR open.
+
+Release Please opens a PR for the version and changelog; GitHub squash-merges it after checks pass. To override the default patch bump, include `Release-As: x.y.z` in a commit footer that reaches `main`.
 
 ```text
 Maintainer PR -> package-quality + ecosystem + review -> merge -> Release Please opens a release PR -> package-quality -> auto-merge -> GitHub Release
@@ -172,22 +181,26 @@ Publishing the GitHub Release starts the PyPI and documentation workflows. After
 -> push the branch to your fork
 -> open a PR from your fork to dev
 -> package-quality and ecosystem run
--> review and merge to dev
+-> review and squash the topic PR into dev
 
 ------ Release
 -> a maintainer opens a PR from dev to main
 -> package-quality, ecosystem, and review
--> merge to main
+-> create a merge commit on main
 -> Release Please opens and auto-merges a release PR
 -> GitHub creates the version tag and release
 -> documentation deploys to GitHub Pages
 -> publish-pypi publishes the package
 -> update-ecosystem updates the forecast_realtime pin in opera-eco
+
+------ Automatic sync after a push to main
+-> if dev is missing commits, open or reuse a PR from main to dev
+-> auto-merge with a merge commit after required checks pass
 ```
 
 ### Workflow summaries
 
-- **Package quality** checks pull requests to `main` or `dev` by building the package, checking the code and documentation, and running the tests.
+- **Package quality** requires a Conventional Commit title for the PR and a Conventional Commit message for each non-merge commit. Editing the PR title reruns the check. It also checks code and documentation and runs tests against the built wheel with branch coverage. Open the run's **Summary** page in GitHub Actions to see coverage by file and the overall percentage.
 - **Ecosystem** runs the OPERA ecosystem contract and pipeline tests for pull requests to `main` or `dev`, except Release Please pull requests.
 - **Release Please** runs after changes reach `main`, then opens or updates the release pull request and enables auto-merge when appropriate.
 - **Publish to PyPI** builds and publishes the package after a release, then starts the ecosystem pin update.

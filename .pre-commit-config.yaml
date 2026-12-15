@@ -1,22 +1,6 @@
-repos:
-  - repo: local
-    hooks:
-      - id: ruff-check
-        name: Run Ruff linter
-        entry: ruff check
-        language: system  # Use the system Python environment
-        types_or: [python, pyi, jupyter]
-      - id: ruff-format
-        name: Ruff formatting
-        entry: ruff format
-        language: system  # Use the system Python environment
-        types_or: [python, pyi, jupyter, markdown]
-      - id: ruff-check
-        name: Check Ruff formatting
-        entry: ruff check --fix
-        language: system  # Use the system Python environment
-        types_or: [python, pyi, jupyter, markdown]
+default_stages: [pre-commit]
 
+repos:
   - repo: local
     hooks:
       - id: conventional-pre-commit
@@ -24,6 +8,18 @@ repos:
         entry: conventional-pre-commit
         language: system
         stages: [commit-msg]
+      - id: ruff-check
+        name: Run Ruff linter
+        entry: ruff check --fix
+        args: [--force-exclude]
+        language: system
+        types_or: [python, pyi, jupyter, markdown]
+      - id: ruff-format
+        name: Run Ruff formatter
+        entry: ruff format
+        args: [--force-exclude]
+        language: system
+        types_or: [python, pyi, jupyter, markdown]
       - id: generate-api-docs
         name: Generate API documentation
         entry: python scripts/generate_api_docs.py
@@ -38,7 +34,7 @@ repos:
         files: ^(notebooks/.*\.py|docs/notebooks/.*\.md|docs/convert_notebooks\.py)$
       - id: pydoclint
         name: Run pydoclint
-        entry: pydoclint src tests
+        entry: pydoclint --style=numpy .
         language: system
         pass_filenames: false
       - id: build-docs
