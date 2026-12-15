@@ -107,29 +107,16 @@ extension point.
 
 ## 4. Code
 
-Start each change from `upstream/dev`. Maintainers promote reviewed changes from `dev` to `main` by pull request.
-
-```text
-issue -> fork -> branch from upstream/dev -> develop and test -> push to fork -> PR to dev -> automatic checks and review -> squash into dev
-```
+Start each change on a fresh branch from `upstream/main`.
 
 Use branch names such as `feature/<issue>`, `fix/<issue>`, and `docs/<topic>`. Use [Conventional Commits](https://www.conventionalcommits.org/) for commit subjects; `fix:`, `feat:`, `deps:`, `docs:`, and `chore:` are the usual types.
 
-Start a branch from the latest `dev`:
+Fetch the latest `main` and create your branch:
 
 ```bash
 git fetch upstream
-git switch -c fix/123-short-description upstream/dev
+git switch -c fix/123-short-description upstream/main
 ```
-
-If you keep a local `dev`, update it without merging:
-
-```bash
-git switch dev
-git pull --ff-only upstream dev
-```
-
-If `dev` has diverged, save uncommitted work and rename it as a backup before creating a fresh `dev` from `upstream/dev`.
 
 When the change is ready, add or update its tests and run:
 
@@ -145,24 +132,16 @@ git push -u origin fix/123-short-description
 
 ## 5. Submit a pull request
 
-Open a PR from your fork to `upstream/dev`. Two workflows run:
+Open a PR from your fork to `upstream/main`. Two workflows run:
 
 - **Package quality** builds the package and checks the code, documentation, and tests; it must pass before the pull request can merge.
 - **Ecosystem** checks compatibility with the OPERA ecosystem packages; this check is optional.
 
-Use a Conventional Commit subject for your PR title. Maintainers squash topic PRs into `dev`, so start your next change on a fresh branch.
+Use a Conventional Commit subject for your PR title. Maintainers squash topic PRs into `main`, so start your next change on a fresh branch.
 
 ## 6. How changes reach a release
 
-Maintainers merge `dev` into `main` without squashing so both branches keep the original commits.
-
-After each push to `main`, GitHub Actions opens or reuses a `main` to `dev` PR if `dev` is missing commits. It enables auto-merge with a merge commit to preserve history. Failed required checks or merge conflicts keep the PR open.
-
-Release Please opens a PR for the version and changelog; GitHub squash-merges it after checks pass. To override the default patch bump, include `Release-As: x.y.z` in a commit footer that reaches `main`.
-
-```text
-Maintainer PR -> package-quality + ecosystem + review -> merge -> Release Please opens a release PR -> package-quality -> auto-merge -> GitHub Release
-```
+After changes merge into `main`, Release Please opens or updates the release PR for the version and changelog. GitHub squash-merges it after checks pass. To override the default patch bump, include `Release-As: x.y.z` in a commit footer that reaches `main`.
 
 Publishing the GitHub Release starts the PyPI and documentation workflows. After PyPI publication succeeds, another workflow updates the `forecast_realtime` pin in `opera-eco`.
 
@@ -176,32 +155,25 @@ Publishing the GitHub Release starts the PyPI and documentation workflows. After
 -> pre-commit install
 
 ------ Development
--> branch from upstream/dev
+-> branch from upstream/main
 -> develop and test
 -> push the branch to your fork
--> open a PR from your fork to dev
+-> open a PR from your fork to main
 -> package-quality and ecosystem run
--> review and squash the topic PR into dev
+-> review and squash the topic PR into main
 
 ------ Release
--> a maintainer opens a PR from dev to main
--> package-quality, ecosystem, and review
--> create a merge commit on main
 -> Release Please opens and auto-merges a release PR
 -> GitHub creates the version tag and release
 -> documentation deploys to GitHub Pages
 -> publish-pypi publishes the package
 -> update-ecosystem updates the forecast_realtime pin in opera-eco
-
------- Automatic sync after a push to main
--> if dev is missing commits, open or reuse a PR from main to dev
--> auto-merge with a merge commit after required checks pass
 ```
 
 ### Workflow summaries
 
 - **Package quality** requires a Conventional Commit title for the PR and a Conventional Commit message for each non-merge commit. Editing the PR title reruns the check. It also checks code and documentation and runs tests against the built wheel with branch coverage. Open the run's **Summary** page in GitHub Actions to see coverage by file and the overall percentage.
-- **Ecosystem** runs the OPERA ecosystem contract and pipeline tests for pull requests to `main` or `dev`, except Release Please pull requests.
+- **Ecosystem** runs the OPERA ecosystem contract and pipeline tests for pull requests to `main`, except Release Please pull requests.
 - **Release Please** runs after changes reach `main`, then opens or updates the release pull request and enables auto-merge when appropriate.
 - **Publish to PyPI** builds and publishes the package after a release, then starts the ecosystem pin update.
 - **Deploy documentation** builds and deploys the documentation to GitHub Pages after a release.
