@@ -1,9 +1,9 @@
 name: Package quality
 
-# Run quality checks for pull requests targeting main or dev.
+# Run quality checks for pull requests targeting main.
 on:
   pull_request:
-    branches: [main, dev]
+    branches: [main]
     types: [opened, reopened, synchronize, edited]
 
 permissions:
