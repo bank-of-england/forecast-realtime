@@ -171,6 +171,10 @@ class ForecastModel(ABC):
     # and X on complete-case rows before fitting.
     _handles_missing_values: bool = True
 
+    # True means the model can forecast a date whose predictors are partly
+    # missing, so lagged designs keep every forecast date, even beyond future X.
+    _handles_missing_forecast_features: bool = False
+
     _handles_mixed_frequencies: bool = True
 
     _supports_multivariate_y: bool = True
@@ -596,7 +600,14 @@ class ForecastModel(ABC):
         """Return the authoritative calendar for a fitted model forecast."""
         configuration = self._fitted_model_configuration
         origin = _as_origin(configuration.forecast_origin if origin is None else origin)
-        design = configuration.design
+        dates = self._calendar_after(origin, steps)
+        if self._forecast_dates_include_origin:
+            dates = pd.DatetimeIndex([origin]).append(dates[:-1])
+        return dates
+
+    def _calendar_after(self, origin, steps):
+        """Return ``steps`` fitted-calendar dates after ``origin``."""
+        design = self._fitted_model_configuration.design
         if design.period_index:
             calendar = pd.PeriodIndex([pd.Period(origin, freq=design.frequency)])
         else:
@@ -606,15 +617,26 @@ class ForecastModel(ABC):
                 else origin
             )
             calendar = pd.DatetimeIndex([anchor])
-        dates = self._infer_forecast_dates(
+        return self._infer_forecast_dates(
             calendar,
-            steps,
+            max(steps, 0),
             frequency=design.frequency,
             start=origin,
         )
-        if self._forecast_dates_include_origin:
-            dates = pd.DatetimeIndex([origin]).append(dates[:-1])
-        return dates
+
+    def _calendar_between(self, start, end):
+        """Return fitted-calendar dates after ``start`` up to and including ``end``."""
+        start, end = _as_origin(start), _as_origin(end)
+        design = self._fitted_model_configuration.design
+        frequency = design.frequency
+        if design.period_index or frequency in ("M", "Q"):
+            first, last = pd.Period(start, frequency), pd.Period(end, frequency)
+            steps = (last - first).n // first.freq.n
+        else:
+            # pandas deprecates Period for some offsets, such as business days.
+            candidates = pd.date_range(start, end, freq=frequency)
+            steps = int((candidates > start).sum())
+        return self._calendar_after(start, steps)
 
     @classmethod
     def _infer_forecast_dates(
@@ -1148,8 +1170,23 @@ class ForecastModel(ABC):
                     None, history.to_wide("X")
                 )
         design_index = None
-        if X_input is None and (has_lags or design.dummies):
+        if (X_input is None or self._handles_missing_forecast_features) and (
+            has_lags or design.dummies
+        ):
             design_index = self._forecast_dates(forecast_origin, steps)
+            last_date = next(
+                (
+                    frame.index[-1]
+                    for frame in (y_design_input, X_design_input)
+                    if frame is not None and len(frame.index)
+                ),
+                None,
+            )
+            if has_lags and last_date is not None:
+                # Lags count periods, so keep any between the history and the origin.
+                design_index = design_index.union(
+                    self._calendar_between(last_date, forecast_origin)
+                )
         X_design = design.build(
             y_design_input,
             X_design_input,

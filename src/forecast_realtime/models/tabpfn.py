@@ -8,15 +8,10 @@ from scipy.fft import rfft, rfftfreq
 from scipy.signal import find_peaks
 
 from forecast_realtime.forecast_model import ForecastModel
+from forecast_realtime.models._tabular import forecast_tabular
 
 _MAX_CONTEXT = 32768
 _SEASONAL_SLOTS = 12
-
-
-def _timestamps(frame):
-    if isinstance(frame.index, pd.PeriodIndex):
-        frame = frame.set_axis(frame.index.to_timestamp(how="end").normalize())
-    return frame
 
 
 def _seasonal_periods(values):
@@ -65,9 +60,15 @@ def _covariate_window(calendars):
     return max(4, round(cycles.get(name, 4) / offset.n))
 
 
-def _feature_matrix(target, dates, predictors, window):
-    """Build context and horizon together; only observed targets determine periods."""
-    calendar = target.index.append(dates)
+def _feature_matrix(target, dates, predictors, window, gap=None):
+    """Build context and horizon together; only observed targets determine periods.
+
+    ``gap`` holds calendar dates between the last observation and the horizon.
+    They count towards positions and lags but are dropped from the result.
+    """
+    rows = target.index.append(dates)
+    gap = rows[:0] if gap is None else gap
+    calendar = target.index.append(gap).append(dates)
     position = np.arange(len(calendar))
     blocks = []
     if predictors is not None:
@@ -105,19 +106,18 @@ def _feature_matrix(target, dates, predictors, window):
         angle = 2 * np.pi * position / period
         periodic[:, 2 * slot] = np.sin(angle)
         periodic[:, 2 * slot + 1] = np.cos(angle)
-    return np.column_stack([*blocks, periodic])
+    return np.column_stack([*blocks, periodic])[calendar.isin(rows)]
 
 
 class ForecastTabPFN(ForecastModel):
     """Forecast each target series independently with a local TabPFNRegressor.
 
     ``fit()`` prepares the regressor configuration without fine-tuning the checkpoint.
-    ``forecast()`` sends the history through the forecast origin and requests
-    the whole horizon in one call. It returns medians by default. To request
-    an 80% prediction interval, pass ``quantiles=[0.1, 0.9]`` to ``forecast()``.
+    ``forecast()`` uses the history through the forecast origin and returns medians
+    by default. To request an 80% prediction interval, pass ``quantiles=[0.1, 0.9]``.
     Supply predictor history as ``X`` at fit time and known future values as
-    ``X`` at forecast time. Predictors with no values in the horizon retain
-    their history, but do not generate lag or rolling-mean features.
+    ``X`` at forecast time. Without feature matching, past-only predictors retain
+    their history but do not generate lag or rolling-mean features.
     The adapter builds the default TabPFN-TS 1.4 time and known-predictor features
     locally; it does not require the time-series pipeline or the hosted client.
 
@@ -134,6 +134,10 @@ class ForecastTabPFN(ForecastModel):
         specify only one of ``model_id`` and ``model_path``.
     estimator_kwargs : dict | None
         Options for the underlying TabPFN regressor, such as ``n_estimators``.
+    match_forecast_features : bool | None
+        For each forecast date, train only on predictor columns with a value on
+        that date. The default (None) enables matching when fitting with target
+        or predictor lags. True always matches; False keeps native inputs.
 
     Notes
     -----
@@ -147,6 +151,7 @@ class ForecastTabPFN(ForecastModel):
 
     _supports_quantiles = True
     _handles_mixed_frequencies = False
+    _handles_missing_forecast_features = True
 
     def __init__(
         self,
@@ -154,6 +159,7 @@ class ForecastTabPFN(ForecastModel):
         device: str = "cpu",
         model_id: str | Path | None = None,
         estimator_kwargs: dict | None = None,
+        match_forecast_features: bool | None = None,
         **kwargs,
     ):
         model_path = kwargs.pop("model_path", None)
@@ -163,6 +169,7 @@ class ForecastTabPFN(ForecastModel):
         self.device = device
         self.model_id = model_id if model_id is not None else model_path
         self.estimator_kwargs = dict(estimator_kwargs or {})
+        self.match_forecast_features = match_forecast_features
 
     @property
     def model_path(self):
@@ -197,15 +204,10 @@ class ForecastTabPFN(ForecastModel):
         return self
 
     def _forecast(self, steps=1, X=None, y=None, forecast_origin=None, quantiles=None):
-        history = _timestamps(self.y if y is None else y)
-        history = history.loc[:forecast_origin, self.y.columns]
-        dates = self._forecast_dates(forecast_origin, steps)
-        predictors = None
-        if self.X is not None:
-            predictors = _timestamps(self.X if X is None else X).reindex(
-                columns=self.X.columns
-            )
+        return forecast_tabular(self, steps, X, y, forecast_origin, quantiles)
 
+    def _predict(self, history, dates, predictors, quantiles):
+        steps = len(dates)
         targets = [
             (series.dropna() if series.count() > 1 else series.fillna(0)).tail(
                 _MAX_CONTEXT
@@ -220,7 +222,10 @@ class ForecastTabPFN(ForecastModel):
         levels = [0.5] if quantiles is None else list(quantiles)
         forecasts = []
         for target in targets:
-            features = _feature_matrix(target, dates, predictors, window)
+            gap = self._calendar_between(target.index[-1], dates[0])
+            features = _feature_matrix(
+                target, dates, predictors, window, gap[gap < dates[0]]
+            )
             model = self._regressor_class(**self._regressor_config)
             model.fit(features[: len(target)], target.to_numpy())
             output = model.predict(

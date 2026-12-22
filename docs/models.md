@@ -2,7 +2,11 @@
 
 All built-in models live under `rt.models` and inherit from `ForecastModel`.
 Lags are supplied at fit/forecast time (`y_lags`/`X_lags`), not in the
-constructor.
+constructor. Lag numbers count calendar periods, not available observations.
+For example, if monthly data end in March and the forecast origin is May,
+March is lag 3 for June. Lags 1 and 2 stay missing unless values for May
+and April are supplied. An OLS forecast that needs May's value will be
+missing; it won't use March as a substitute.
 
 Optional models are imported when their public attribute is first accessed.
 Install the extra for the model you use, for example `pip install
@@ -145,10 +149,31 @@ value on at least one requested date. A zero counts; a value beyond the horizon
 does not. Leaving imputation off does not turn a predictor's history into a
 future path. A backend may still interpolate gaps in a supplied path.
 
+For TabICLv2 and TabPFN, fit with `y_lags=3` to include three lags of the
+first target column as predictors. When forecasting from the last observation,
+the last observed target appears as lag 1 at the first step, lag 2 at the
+second, and lag 3 at the third. Lags that depend on unobserved targets stay
+missing. This does not require imputing `X`. To exclude generated lags from
+a formula, use `raw(.)` instead of `.`.
+
+When fitting with target or predictor lags, TabICLv2 and TabPFN automatically
+train each horizon on the columns available at that date.
+For example, with `y_lags=3` and `X_lags=3`, the third step can use the
+last observed target and predictors as lag 3, but not their unavailable lag 1
+or lag 2. A supplied future predictor still participates on dates when it is
+known. This keeps the target in its original units and does not fill missing
+predictors. Dates that share a feature set share one backend prediction.
+Without lags, both models keep the native behavior described below. Set
+`match_forecast_features=True` to match even without lags, or `False` to keep
+native inputs even with lags. This option affects no other model.
+
 TabICLv2 returns the upstream mean; the other five wrappers return medians.
 The comparisons below use local inference with the same checkpoint, device,
 history and future inputs. TabPFN reproduces the time-series pipeline's
-features locally because the upstream pipeline requires pandas 2.
+features locally because the upstream pipeline requires pandas 2. If a target
+ends before the forecast origin, both models forecast from its last observation
+and return only the requested dates, so their time index counts the missing
+periods.
 
 | Model | Targets | Predictor with no value in the horizon | Upstream details |
 |---|---|---|---|

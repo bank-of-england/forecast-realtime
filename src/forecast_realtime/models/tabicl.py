@@ -8,6 +8,7 @@ import pandas as pd
 from tqdm import tqdm
 
 from forecast_realtime.forecast_model import ForecastModel
+from forecast_realtime.models._tabular import forecast_tabular
 
 _show_series_progress = ContextVar("tabicl_show_series_progress", default=True)
 
@@ -21,21 +22,15 @@ def _series_progress(iterable, **options):
     return tqdm(iterable, **options)
 
 
-def _timestamps(frame):
-    if isinstance(frame.index, pd.PeriodIndex):
-        frame = frame.set_axis(frame.index.to_timestamp(how="end").normalize())
-    return frame
-
-
 class ForecastTabICLv2(ForecastModel):
     """Forecast each target series independently with the local TabICLv2 forecaster.
 
     ``fit()`` prepares ``TabICLForecaster`` without fine-tuning its weights.
-    ``forecast()`` uses the history through the forecast origin to predict the
-    whole horizon in one call. Point forecasts are the backend's default mean;
-    quantile requests return the requested quantiles. Supply predictor history
-    as ``X`` at fit time and known future values as ``X`` at forecast time.
-    Predictors with no values in the horizon remain in the context. TabICL 2.2.0's
+    ``forecast()`` uses the history through the forecast origin. Point forecasts
+    use the backend's mean; quantile requests return the requested quantiles.
+    Supply predictor history as ``X`` at fit time and known future values as ``X``
+    at forecast time. Without feature matching, past-only predictors remain in
+    the context. TabICL 2.2.0's
     time-series forecaster requires predictors that can be converted to numbers;
     it does not accept raw string labels.
 
@@ -53,6 +48,10 @@ class ForecastTabICLv2(ForecastModel):
         as ``tabicl_config``.
     progressbar : bool
         Show TabICL's per-series prediction bar. Default is False.
+    match_forecast_features : bool | None
+        For each forecast date, train only on predictor columns with a value on
+        that date. The default (None) enables matching when fitting with target
+        or predictor lags. True always matches; False keeps native inputs.
 
     Notes
     -----
@@ -64,6 +63,7 @@ class ForecastTabICLv2(ForecastModel):
 
     _supports_quantiles = True
     _handles_mixed_frequencies = False
+    _handles_missing_forecast_features = True
 
     def __init__(
         self,
@@ -72,6 +72,7 @@ class ForecastTabICLv2(ForecastModel):
         model_id: str | Path | None = None,
         estimator_kwargs: dict | None = None,
         progressbar: bool = False,
+        match_forecast_features: bool | None = None,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -79,6 +80,7 @@ class ForecastTabICLv2(ForecastModel):
         self.model_id = model_id
         self.estimator_kwargs = dict(estimator_kwargs or {})
         self.progressbar = progressbar
+        self.match_forecast_features = match_forecast_features
 
     def _fit(self, y, X=None):
         try:
@@ -112,32 +114,47 @@ class ForecastTabICLv2(ForecastModel):
         return self
 
     def _forecast(self, steps=1, X=None, y=None, forecast_origin=None, quantiles=None):
-        history = _timestamps(self.y if y is None else y)
-        history = history.loc[:forecast_origin, self.y.columns]
+        return forecast_tabular(self, steps, X, y, forecast_origin, quantiles)
+
+    def _predict(self, history, dates, regressors, quantiles):
+        steps = len(dates)
         context = history.rename_axis(index="timestamp", columns="item_id")
         context = context.stack(future_stack=True).rename("target").reset_index()
-        dates = self._forecast_dates(forecast_origin, steps)
         index = pd.MultiIndex.from_product(
             [dates, history.columns], names=["timestamp", "item_id"]
         )
 
-        future = index.to_frame(index=False)
-        if self.X is not None:
-            regressors = _timestamps(self.X if X is None else X).reindex(
-                columns=self.X.columns
-            )
-            horizon = regressors.reindex(dates).dropna(axis=1, how="all")
+        # The backend counts rows, not periods, so forecast each series from its
+        # last observation and return only the requested dates.
+        paths = []
+        for name, series in history.items():
+            end = series.last_valid_index() if series.count() > 1 else history.index[-1]
+            gap = self._calendar_between(end, dates[0])
+            timestamps = gap[gap < dates[0]].append(dates)
+            paths.append(pd.DataFrame({"timestamp": timestamps, "item_id": name}))
+        future = pd.concat(paths, ignore_index=True).sort_values(
+            "timestamp", kind="stable", ignore_index=True
+        )
+        requested = pd.MultiIndex.from_frame(future)
+        if regressors is not None:
+            known = regressors.reindex(dates).dropna(axis=1, how="all").columns
             names = {
                 name: f"covariate_{number}" for number, name in enumerate(regressors)
             }
             if names:
                 context = context.join(regressors.rename(columns=names), on="timestamp")
-                future = future.join(horizon.rename(columns=names), on="timestamp")
+                future = future.join(
+                    regressors[known].rename(columns=names), on="timestamp"
+                )
 
         inferred = history.index.inferred_freq if len(history) >= 3 else None
-        regular = inferred is not None and pd.date_range(
-            history.index[-1], periods=steps + 1, freq=inferred
-        )[1:].equals(dates)
+        regular = (
+            inferred is not None
+            and len(requested) == len(index)
+            and pd.date_range(history.index[-1], periods=steps + 1, freq=inferred)[
+                1:
+            ].equals(dates)
+        )
         options = (
             {"prediction_length": steps}
             if regular and len(future.columns) == 2
@@ -154,8 +171,8 @@ class ForecastTabICLv2(ForecastModel):
             _show_series_progress.reset(token)
         if (
             not prediction.index.is_unique
-            or len(prediction) != len(index)
-            or not index.isin(prediction.index).all()
+            or len(prediction) != len(requested)
+            or not requested.isin(prediction.index).all()
         ):
             raise ValueError(
                 "Backend forecasts do not match the requested dates and targets."

@@ -4,6 +4,7 @@ import pytest
 
 from forecast_realtime._model_data import ModelData
 from forecast_realtime.forecast_model import (
+    ForecastContext,
     ForecastModel,
     ForecastResult,
 )
@@ -143,6 +144,40 @@ def test_counterfactual_lag_design_uses_supplied_history_at_later_origin():
     forecast_date = origin + pd.offsets.MonthEnd(1)
     assert model.forecast_design.loc[forecast_date, "target_lag1"] == 400.0
     assert model.forecast_design.loc[forecast_date, "driver_lag1"] == 4.0
+
+
+@pytest.mark.filterwarnings("error::FutureWarning")
+@pytest.mark.parametrize("freq", ["ME", "QE", "D", "B", "2D"])
+def test_lag_calendar_keeps_periods_between_history_and_forecast(freq):
+    # Start on a Thursday so three business days span a weekend.
+    dates = pd.date_range("2020-01-02", periods=6, freq=freq)
+    y = pd.DataFrame({"target": [1.0, 2.0, 3.0]}, index=dates[:3])
+    X = pd.DataFrame({"driver": [10.0, 20.0, 30.0]}, index=dates[:3])
+    model = _DesignRecordingModel().fit(y, X, y_lags=3, X_lags=3)
+
+    model.forecast(context=ForecastContext(y, X, forecast_origin=dates[4]))
+
+    assert model.forecast_design.index.tolist() == dates.tolist()
+    row = model.forecast_design.loc[dates[5]]
+    np.testing.assert_equal(
+        row[["target_lag1", "target_lag2", "target_lag3"]].to_numpy(),
+        [np.nan, np.nan, 3.0],
+    )
+    np.testing.assert_equal(
+        row[["driver_lag1", "driver_lag2", "driver_lag3"]].to_numpy(),
+        [np.nan, np.nan, 30.0],
+    )
+
+
+def test_lag_calendar_accepts_empty_supplied_history():
+    dates = pd.date_range("2020-01-31", periods=3, freq="ME")
+    y = pd.DataFrame({"target": [1.0, 2.0, 3.0]}, index=dates)
+    model = _DesignRecordingModel().fit(y, y_lags=1)
+
+    model.forecast(context=ForecastContext(y.iloc[:0], None, forecast_origin=dates[-1]))
+
+    assert model.forecast_design.index.tolist() == [pd.Timestamp("2020-04-30")]
+    assert model.forecast_design["target_lag1"].isna().all()
 
 
 @pytest.mark.parametrize("include_origin", [False, True])

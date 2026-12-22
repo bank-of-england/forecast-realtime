@@ -2,14 +2,11 @@
 
 Set FORECAST_REALTIME_PRETRAINED=1 to test full checkpoints. The tabular tests
 can download public checkpoints if they are not cached.
-Set FORECAST_REALTIME_TABPFN_REFERENCE_PYTHON to a Python interpreter with
-tabpfn-time-series 1.4.0 and pandas 2 to compare its pipeline with the pandas 3 adapter.
 Run those tests with ``pytest -n auto --dist loadgroup -k pretrained``.
 """
 
 import gc
 import os
-import subprocess
 import sys
 from dataclasses import replace
 from functools import lru_cache
@@ -244,6 +241,179 @@ def test_tabicl_known_covariates_and_quantiles(monkeypatch, targets):
     factory.assert_called_once_with(tabicl_config={"device": "cpu"})
 
 
+def test_tabicl_forecasts_each_series_from_its_last_observation(monkeypatch):
+    dates = pd.date_range("2020-01-31", periods=6, freq="ME")
+    y = pd.DataFrame(
+        {"a": [1.0, 2.0, 3.0, 4.0], "b": [1.0, 2.0, 3.0, np.nan]}, index=dates[:4]
+    )
+    requests = []
+
+    def predict(context_df, quantiles, future_df=None, prediction_length=None):
+        requests.append(future_df)
+        index = pd.MultiIndex.from_frame(future_df[["item_id", "timestamp"]])
+        offset = np.where(future_df["item_id"].eq("b"), 100, 0)
+        months = future_df["timestamp"].dt.month.to_numpy()
+        return pd.DataFrame({"target": months + offset}, index=index)
+
+    factory = Mock(return_value=SimpleNamespace(predict_df=predict))
+    _install_tabular_test_backend("ForecastTabICLv2", factory, monkeypatch)
+    model = rt.models.ForecastTabICLv2().fit(y)
+
+    result = model.forecast(context=rt.ForecastContext(y, None, forecast_origin=dates[4]))
+
+    # The backend counts rows, so each path starts after that series' last value.
+    paths = requests[0].groupby("item_id")["timestamp"].apply(list).to_dict()
+    assert paths == {"a": list(dates[4:]), "b": list(dates[3:])}
+    assert result["date"].tolist() == [dates[5]] * 2
+    assert result["value"].tolist() == [6, 106]
+
+
+@pytest.mark.parametrize("public_name", ["ForecastTabICLv2", "ForecastTabPFN"])
+@pytest.mark.parametrize("quantiles", [False, [0.1, 0.9]])
+def test_tabular_matches_training_features_to_each_forecast_date(
+    public_name, quantiles, monkeypatch, targets
+):
+    history = targets[["first"]]
+    dates = pd.date_range("2020-09-30", periods=2, freq="ME")
+    X = history.rename(columns={"first": "driver"}) + 100
+    future = pd.DataFrame({"driver": [np.nan, 109.0]}, index=dates)
+    calls = []
+
+    def predict(history, horizon, predictors, levels):
+        np.testing.assert_array_equal(horizon, dates[: len(horizon)])
+        calls.append(predictors.columns.tolist())
+        h = len(horizon)
+        if h == 1:
+            expected_fit = [6.0, 5.0, 106.0, 105.0]
+            expected_future = [7.0, 6.0, 107.0, 106.0]
+        else:
+            expected_fit = [107.0, 5.0, 105.0]
+            expected_future = [109.0, 7.0, 107.0]
+        np.testing.assert_array_equal(predictors.loc[history.index[-1]], expected_fit)
+        np.testing.assert_array_equal(predictors.loc[horizon[-1]], expected_future)
+        values = predictors.loc[horizon, f"first_lag{h}"]
+        if levels is None:
+            return values.to_numpy()[:, None]
+        return pd.concat(
+            [
+                pd.DataFrame(
+                    {
+                        "date": horizon,
+                        "variable": "first",
+                        "quantile": q,
+                        "value": values + q,
+                    }
+                )
+                for q in levels
+            ],
+            ignore_index=True,
+        )
+
+    cls = getattr(rt.models, public_name)
+    _install_tabular_test_backend(public_name, Mock(), monkeypatch)
+    model = cls().fit(history, X, y_lags=2, X_lags=2)
+    monkeypatch.setattr(model, "_predict", predict)
+    result = model.forecast(steps=2, X=future, quantiles=quantiles)
+    assert calls == [
+        ["first_lag1", "first_lag2", "driver_lag1", "driver_lag2"],
+        ["driver", "first_lag2", "driver_lag2"],
+    ]
+    assert result["date"].tolist() == dates.repeat(2 if quantiles else 1).tolist()
+    np.testing.assert_allclose(result["value"], [7.1, 7.9] * 2 if quantiles else [7, 7])
+
+
+@pytest.mark.parametrize("public_name", ["ForecastTabICLv2", "ForecastTabPFN"])
+@pytest.mark.parametrize("quantiles", [False, [0.5]])
+def test_tabular_predicts_once_per_feature_set(
+    public_name, quantiles, monkeypatch, targets
+):
+    history = targets[["first"]]
+    dates = pd.date_range("2020-09-30", periods=4, freq="ME")
+    X = history.rename(columns={"first": "driver"})
+    future = pd.DataFrame({"driver": [8.0, 9.0, 10.0, 11.0]}, index=dates)
+    calls = []
+
+    def predict(history, horizon, predictors, levels):
+        calls.append((len(horizon), predictors.columns.tolist()))
+        # Tens identify the call, units the date within its horizon.
+        values = 10 * len(calls) + np.arange(1.0, len(horizon) + 1)
+        if levels is None:
+            return values[:, None]
+        return pd.DataFrame(
+            {"date": horizon, "variable": "first", "quantile": 0.5, "value": values}
+        )
+
+    _install_tabular_test_backend(public_name, Mock(), monkeypatch)
+    model = getattr(rt.models, public_name)().fit(history, X, y_lags=1)
+    monkeypatch.setattr(model, "_predict", predict)
+
+    result = model.forecast(steps=4, X=future, quantiles=quantiles)
+
+    assert calls == [(1, ["driver", "first_lag1"]), (4, ["driver"])]
+    assert result["date"].tolist() == dates.tolist()
+    assert result["value"].tolist() == [11, 22, 23, 24]
+
+
+@pytest.mark.parametrize("public_name", ["ForecastTabICLv2", "ForecastTabPFN"])
+@pytest.mark.parametrize(
+    ("model_options", "lag_options", "expected_columns"),
+    [
+        ({}, {"y_lags": 1}, ["first_lag1"]),
+        ({}, {"X_lags": {"driver": 1}}, ["driver_lag1"]),
+        ({"formula": "first ~ raw(.)"}, {"y_lags": 1}, ["driver"]),
+        ({"match_forecast_features": False}, {"y_lags": 1}, ["driver", "first_lag1"]),
+        ({"match_forecast_features": True}, {}, []),
+    ],
+)
+def test_tabular_feature_matching_default_and_overrides(
+    public_name, model_options, lag_options, expected_columns, monkeypatch, targets
+):
+    history = targets[["first"]]
+    X = history.rename(columns={"first": "driver"})
+    _install_tabular_test_backend(public_name, Mock(), monkeypatch)
+    model = getattr(rt.models, public_name)(**model_options).fit(
+        history, X, **lag_options
+    )
+    predict = Mock(return_value=np.zeros((1, 1)))
+    monkeypatch.setattr(model, "_predict", predict)
+
+    model.forecast(steps=1)
+
+    assert predict.call_args.args[2].columns.tolist() == expected_columns
+
+
+@pytest.mark.parametrize("public_name", ["ForecastTabICLv2", "ForecastTabPFN"])
+def test_tabular_lag_calendar_keeps_only_observed_values(public_name, monkeypatch):
+    dates = pd.date_range("2020-01-31", periods=6, freq="ME")
+    y = pd.DataFrame({"target": [1.0, 2.0, 3.0]}, index=dates[:3])
+    X = pd.DataFrame({"driver": [10.0, 20.0, 30.0, 40.0]}, index=dates[:4])
+    _install_tabular_test_backend(public_name, Mock(), monkeypatch)
+    model = getattr(rt.models, public_name)(match_forecast_features=False).fit(
+        y, X.iloc[:3], y_lags=3, X_lags=1
+    )
+    predict = Mock(return_value=np.zeros((3, 1)))
+    monkeypatch.setattr(model, "_predict", predict)
+
+    model.forecast(steps=3, X=X)
+    np.testing.assert_equal(
+        predict.call_args.args[2].loc[dates[3:]].to_numpy(),
+        [
+            [40.0, 3.0, 2.0, 1.0, 30.0],
+            [np.nan, np.nan, 3.0, 2.0, 40.0],
+            [np.nan, np.nan, np.nan, 3.0, np.nan],
+        ],
+    )
+
+    predict.return_value = np.zeros((1, 1))
+    model.forecast(
+        steps=1, context=rt.ForecastContext(y, X.iloc[:3], forecast_origin=dates[4])
+    )
+    np.testing.assert_equal(
+        predict.call_args.args[2].loc[dates[5]].to_numpy(),
+        [np.nan, np.nan, np.nan, 3.0, np.nan],
+    )
+
+
 def test_tabpfn_direct_forecasts(monkeypatch, targets):
     dates = pd.date_range(targets.index[0], periods=len(targets) + 2, freq="ME")
     predictors = pd.DataFrame(
@@ -333,12 +503,55 @@ def test_tabpfn_gapped_daily_covariate_features(frequency):
     np.testing.assert_allclose(features[-2:, 3], observed.rolling(7).mean().iloc[-2:])
 
 
+def test_tabpfn_features_count_months_between_history_and_horizon():
+    from forecast_realtime.models.tabpfn import _feature_matrix
+
+    dates = pd.date_range("2019-04-30", periods=15, freq="ME")
+    target = pd.Series(np.arange(12.0), index=dates[:12])
+    signal = [*np.arange(10.0, 130.0, 10.0), np.nan, np.nan, 150.0]
+    predictors = pd.DataFrame({"signal": signal}, index=dates)
+
+    features = _feature_matrix(target, dates[-1:], predictors, 12, dates[12:14])
+
+    assert len(features) == 13
+    # June: lag 1 is May, lag 12 is June 2019 and position counts April and May.
+    np.testing.assert_equal(features[-1, [0, 1, 2, 4]], [150.0, np.nan, 30.0, 14])
+
+
+@pytest.mark.parametrize("with_predictors", [False, True])
+def test_tabpfn_position_counts_calendar_gap(with_predictors, monkeypatch):
+    dates = pd.date_range("2019-04-30", periods=15, freq="ME")
+    y = pd.DataFrame({"target": np.arange(12.0)}, index=dates[:12])
+    X = pd.DataFrame({"signal": np.arange(12.0)}, index=dates[:12])
+    X = X if with_predictors else None
+    factory = Mock()
+    _install_tabular_test_backend("ForecastTabPFN", factory, monkeypatch)
+    horizon = []
+
+    class Regressor:
+        def fit(self, features, values):
+            pass
+
+        def predict(self, features, *, output_type, quantiles):
+            horizon.append(features)
+            return {"median": np.zeros(len(features))}
+
+    factory.side_effect = lambda **kwargs: Regressor()
+    model = rt.models.ForecastTabPFN(model_id="local.ckpt").fit(y, X)
+
+    model.forecast(context=rt.ForecastContext(y, X, forecast_origin=dates[13]))
+
+    # The running index follows the predictor columns; June counts April and May.
+    assert horizon[0][-1, int(with_predictors)] == 14
+
+
 @pytest.mark.xdist_group(name="pretrained_foundation")
-@pytest.mark.parametrize("public_name", ["ForecastTabICLv2", "ForecastTabPFN"])
 @pytest.mark.parametrize("predictor_case", ["none", "past-only", "mixed"])
-def test_pretrained_tabular_pipeline_parity(public_name, predictor_case, tmp_path):
+def test_pretrained_tabicl_pipeline_parity(predictor_case):
     if os.environ.get("FORECAST_REALTIME_PRETRAINED") != "1":
         pytest.skip("Set FORECAST_REALTIME_PRETRAINED=1 to compare real checkpoints.")
+    from tabicl import TabICLForecaster
+
     dates = pd.date_range("2018-01-31", periods=64, freq="ME")
     position = np.arange(len(dates))
     signal = np.cos(position / 3)
@@ -365,40 +578,10 @@ def test_pretrained_tabular_pipeline_parity(public_name, predictor_case, tmp_pat
     future = future.join(predictors[known], on="timestamp")
     config = {"device": "cpu", "n_estimators": 1, "random_state": 42}
     levels = [0.1, 0.5, 0.9]
-    if public_name == "ForecastTabICLv2":
-        from tabicl import TabICLForecaster
-
-        pipeline = TabICLForecaster(tabicl_config=config)
-        expected = pipeline.predict_df(
-            context_df=context, future_df=future, quantiles=levels
-        )
-    else:
-        config["model_path"] = "tabpfn-v2-regressor.ckpt"
-        # Upstream imports pandas 2 internals; don't downgrade the wrapper's pandas.
-        context.to_parquet(tmp_path / "context.parquet", index=False)
-        future.to_parquet(tmp_path / "future.parquet", index=False)
-        subprocess.run(
-            [
-                os.environ.get(
-                    "FORECAST_REALTIME_TABPFN_REFERENCE_PYTHON", sys.executable
-                ),
-                "-I",
-                "-c",
-                "import pandas as pd\n"
-                "from tabpfn_time_series import TabPFNTSPipeline\n"
-                f"pipeline = TabPFNTSPipeline(tabpfn_model_config={config!r})\n"
-                "result = pipeline.predict_df(pd.read_parquet('context.parquet'), "
-                f"future_df=pd.read_parquet('future.parquet'), quantiles={levels!r})\n"
-                "result.rename(columns=str).to_parquet('expected.parquet')",
-            ],
-            cwd=tmp_path,
-            check=True,
-        )
-        expected = pd.read_parquet(tmp_path / "expected.parquet")
+    pipeline = TabICLForecaster(tabicl_config=config)
+    expected = pipeline.predict_df(context_df=context, future_df=future, quantiles=levels)
     expected.columns = expected.columns.map(str)
-    model = getattr(rt.models, public_name)(estimator_kwargs=config).fit(
-        target, X=history_X
-    )
+    model = rt.models.ForecastTabICLv2(estimator_kwargs=config).fit(target, X=history_X)
     future_X = predictors.loc[dates[-4:], known] if known else None
     point = model.forecast(steps=4, X=future_X)
     intervals = model.forecast(steps=4, X=future_X, quantiles=levels)

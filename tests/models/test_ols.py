@@ -38,6 +38,29 @@ def test_build_lagged_design_warns_for_unknown_X_lags_key():
     assert not any(column.startswith("typo") for column in design.columns)
 
 
+def test_ols_uses_march_as_junes_third_lag_with_a_may_origin():
+    dates = pd.date_range(end="2020-03-31", periods=12, freq="ME")
+    y = pd.DataFrame({"target": np.arange(1.0, 13.0)}, index=dates)
+    model = rt.models.ForecastOLS(formula="target ~ target_lag3").fit(y, y_lags=3)
+
+    forecast = model.forecast(
+        context=rt.ForecastContext(y, None, forecast_origin=pd.Timestamp("2020-05-31"))
+    )
+
+    assert forecast["date"].item() == pd.Timestamp("2020-06-30")
+    assert forecast["value"].item() == pytest.approx(15.0)
+
+
+def test_ols_with_lags_rejects_a_short_future_X_path():
+    dates = pd.date_range("2020-01-31", periods=13, freq="ME")
+    y = pd.DataFrame({"target": np.arange(12.0)}, index=dates[:12])
+    X = pd.DataFrame({"driver": np.arange(13.0) ** 2}, index=dates)
+    model = rt.models.ForecastOLS().fit(y, X.iloc[:12], y_lags=1)
+
+    with pytest.raises(ValueError, match="need 2"):
+        model.forecast(steps=2, X=X.iloc[12:])
+
+
 def test_ols_scaling():
     """Test basic recursive fit with synthetic data."""
     y_train, X_train, y_test, X_test, true_coef = sample_regression_data(
