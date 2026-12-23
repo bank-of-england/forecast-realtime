@@ -124,6 +124,19 @@ def test_quantile_fit_rejects_unsorted_or_duplicate_levels():
             QuantileFit(coefficients=np.zeros((2, 2)), quantiles=quantiles)
 
 
+@pytest.mark.parametrize("quantiles", [("0.5",), (None,), None, (True,)])
+def test_quantile_fit_rejects_non_numeric_levels(quantiles):
+    with pytest.raises(ValueError, match="sorted, distinct"):
+        QuantileFit(coefficients=np.zeros((2, 1)), quantiles=quantiles)
+
+
+@pytest.mark.parametrize("tau", ["0.5", None, True, 1.5, float("nan")])
+def test_coefficients_for_rejects_invalid_tau(tau):
+    fit = QuantileFit(coefficients=np.zeros((2, 1)), quantiles=(0.5,))
+    with pytest.raises(ValueError, match="tau must lie strictly between 0 and 1"):
+        fit.coefficients_for(tau)
+
+
 def test_quantile_fit_terms_length_checked():
     with pytest.raises(ValueError, match="terms"):
         QuantileFit(np.zeros((2, 1)), (0.5,), terms=("Intercept",))

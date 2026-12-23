@@ -1,0 +1,344 @@
+"""Tests for the linear quantile regression model."""
+
+import numpy as np
+import pandas as pd
+import pytest
+
+import forecast_realtime as rt
+from forecast_realtime.models.quantile_regression import ForecastQuantileRegression
+from forecast_realtime.qreg import (
+    DEFAULT_QUANTILES,
+    FrequentistQuantileEstimator,
+    QuantileFit,
+)
+
+from .sample_regression import sample_regression_data
+
+GRID = (0.1, 0.5, 0.9)
+COLUMNS = ["date", "variable", "quantile", "value"]
+
+
+def _data(n_train=41, n_future=3, seed=0):
+    """Monthly heteroskedastic data: the noise scale grows with |x|."""
+    index = pd.date_range("2015-01-31", periods=n_train + n_future, freq="ME")
+    rng = np.random.default_rng(seed)
+    x = rng.normal(size=len(index))
+    z = rng.normal(size=len(index))
+    noise = (0.5 + 0.5 * np.abs(x)) * rng.normal(size=len(index))
+    target = pd.DataFrame(
+        {"target": (1.0 + 2.0 * x - 0.5 * z + noise)[:n_train]}, index=index[:n_train]
+    )
+    regressors = pd.DataFrame({"x": x, "z": z}, index=index)
+    return target, regressors.iloc[:n_train], regressors.iloc[n_train:]
+
+
+def _sample(n_train=61, n_test=4):
+    y_train, X_train, y_test, X_test, _ = sample_regression_data(
+        n_train=n_train, n_test=n_test, noise_std=0.5, random_seed=3
+    )
+    return y_train, X_train, X_test
+
+
+def _design(model):
+    """The intercept-first design LinearRegression builds for OLS."""
+    return np.column_stack([np.ones(len(model.y)), model.X.to_numpy(float)])
+
+
+def _wide(result):
+    return result.pivot(index="date", columns="quantile", values="value")
+
+
+def test_direct_quantiles_per_horizon():
+    y, X, future = _sample()
+    steps = 3
+    model = ForecastQuantileRegression(steps=steps, quantiles=GRID).fit(y, X=X)
+
+    result = model.forecast(steps=steps, X=future, quantiles=list(GRID))
+
+    assert list(result.columns) == COLUMNS
+    assert len(result) == steps * len(GRID)
+    assert set(result["variable"]) == {"target"}
+    origin = np.concatenate([[1.0], future.iloc[0].to_numpy(float)])
+    expected = np.vstack(
+        [origin @ model.quantile_fits_[h].coefficients for h in range(steps)]
+    )
+    np.testing.assert_allclose(_wide(result).to_numpy(), expected, atol=1e-12)
+    assert not np.allclose(
+        model.quantile_fits_[0].coefficients, model.quantile_fits_[1].coefficients
+    )
+
+
+def test_point_forecast_equals_median_quantile():
+    y, X, future = _sample()
+    model = ForecastQuantileRegression(steps=3, quantiles=GRID).fit(y, X=X)
+
+    point = model.forecast(steps=3, X=future)
+    density = model.forecast(steps=3, X=future, quantiles=[0.5])
+
+    np.testing.assert_allclose(density["value"], point["value"], atol=1e-12)
+    for h in range(4):
+        np.testing.assert_array_equal(
+            np.ravel(model.betas_[h]), model.quantile_fits_[h].coefficients_for(0.5)
+        )
+
+
+def test_true_requests_subset_of_default_grid():
+    y, X, future = _data()
+    model = ForecastQuantileRegression(forecast_strategy="recursive").fit(y, X=X)
+
+    assert model.quantiles == DEFAULT_QUANTILES
+    result = model.forecast(steps=len(future), X=future, quantiles=True)
+
+    assert result["quantile"].drop_duplicates().tolist() == [0.16, 0.5, 0.84]
+    assert len(result) == 3 * len(future)
+
+
+def test_unfitted_level_raises():
+    y, X, future = _data()
+    model = ForecastQuantileRegression(forecast_strategy="recursive", quantiles=GRID).fit(
+        y, X=X
+    )
+
+    with pytest.raises(ValueError, match=r"0\.25.*0\.1, 0\.5, 0\.9.*quantiles="):
+        model.forecast(steps=len(future), X=future, quantiles=[0.25, 0.5])
+
+
+def test_median_always_fitted():
+    y, X, _ = _data()
+    model = ForecastQuantileRegression(
+        forecast_strategy="recursive", quantiles=(0.9, 0.1)
+    ).fit(y, X=X)
+
+    assert model.quantiles == (0.1, 0.5, 0.9)
+    assert model.quantile_fits_[0].quantiles == (0.1, 0.5, 0.9)
+
+
+def _crossing_model(crossing):
+    y, X, future = _data()
+    model = ForecastQuantileRegression(
+        forecast_strategy="recursive", quantiles=GRID, crossing=crossing
+    ).fit(y, X=X)
+    fit = model.quantile_fits_[0]
+    # Reversing the columns makes every forecast density decreasing in tau.
+    model.quantile_fits_[0] = QuantileFit(
+        fit.coefficients[:, ::-1], fit.quantiles, terms=fit.terms
+    )
+    return model, future
+
+
+def test_output_never_crosses():
+    model, future = _crossing_model("rearrange")
+    rows = np.column_stack([np.ones(len(future)), future.to_numpy(float)])
+    raw = rows @ model.quantile_fits_[0].coefficients
+    assert (np.diff(raw, axis=1) < 0).any()
+
+    with pytest.warns(UserWarning, match="Rearranged 3 of 3 densities"):
+        result = model.forecast(steps=len(future), X=future, quantiles=list(GRID))
+
+    values = _wide(result).to_numpy()
+    assert (np.diff(values, axis=1) >= 0).all()
+    np.testing.assert_allclose(values, np.sort(raw, axis=1), atol=1e-12)
+
+
+def test_crossing_error_mode_raises():
+    model, future = _crossing_model("error")
+
+    with pytest.raises(ValueError, match="not non-decreasing in quantile"):
+        model.forecast(steps=len(future), X=future, quantiles=list(GRID))
+
+
+def test_recursive_rejects_y_lags():
+    y, X, future = _data()
+    model = ForecastQuantileRegression(forecast_strategy="recursive", quantiles=GRID).fit(
+        y, X=X, y_lags=1
+    )
+
+    assert not model.forecast(steps=2, X=future).empty
+    with pytest.raises(ValueError, match="Recursive quantiles do not support target"):
+        model.forecast(steps=2, X=future, quantiles=[0.1, 0.9])
+
+
+def test_recursive_without_lags_matches_direct_h1():
+    y, X, future = _data()
+    recursive = ForecastQuantileRegression(
+        forecast_strategy="recursive", quantiles=GRID
+    ).fit(y, X=X)
+    direct = ForecastQuantileRegression(steps=1, quantiles=GRID).fit(y, X=X)
+
+    expected = recursive.forecast(steps=1, X=future, quantiles=list(GRID))
+    pd.testing.assert_frame_equal(
+        direct.forecast(steps=1, X=future, quantiles=list(GRID)), expected
+    )
+
+
+def test_recursive_quantiles_use_one_row_per_step():
+    y, X, future = _data()
+    model = ForecastQuantileRegression(forecast_strategy="recursive", quantiles=GRID).fit(
+        y, X=X
+    )
+
+    result = model.forecast(steps=len(future), X=future, quantiles=list(GRID))
+
+    rows = np.column_stack([np.ones(len(future)), future.to_numpy(float)])
+    expected = rows @ model.quantile_fits_[0].coefficients
+    np.testing.assert_allclose(_wide(result).to_numpy(), expected, atol=1e-12)
+    assert _wide(result).index.equals(future.index)
+
+
+@pytest.mark.parametrize("strategy", ["recursive", "direct"])
+def test_fitted_values_contract(strategy):
+    y, X, _ = _data()
+    model = ForecastQuantileRegression(
+        forecast_strategy=strategy, steps=2, quantiles=GRID
+    ).fit(y, X=X)
+
+    fitted = model.fitted_values_
+    assert isinstance(fitted, pd.Series)
+    assert fitted.name == "target"
+    assert fitted.index.equals(model.y.index)
+    median = _design(model) @ model.quantile_fits_[0].coefficients_for(0.5)
+    np.testing.assert_allclose(fitted.to_numpy(), median, atol=1e-12)
+
+
+def test_formula_and_dummies_supported():
+    y, X, future = _data()
+    extra = X.assign(unused=np.linspace(0.0, 1.0, len(X)))
+    model = ForecastQuantileRegression(
+        forecast_strategy="recursive", formula="target ~ x", quantiles=GRID
+    ).fit(y, X=extra)
+    assert model.quantile_fits_[0].terms == ("Intercept", "x")
+    result = model.forecast(
+        steps=len(future), X=future.assign(unused=1.0), quantiles=list(GRID)
+    )
+    assert len(result) == len(future) * len(GRID)
+
+    dummy_date = y.index[4]
+    model = ForecastQuantileRegression(forecast_strategy="recursive", quantiles=GRID).fit(
+        y, X=X, dummies={"event": dummy_date}
+    )
+    fit = model.quantile_fits_[0]
+    assert fit.terms == ("Intercept", "x", "z", "event")
+    # Dummies are fitted jointly, never partialled out as for OLS.
+    expected = FrequentistQuantileEstimator().fit(
+        y.to_numpy(float).ravel(), _design(model), GRID
+    )
+    np.testing.assert_allclose(fit.coefficients, expected.coefficients, atol=1e-8)
+    result = model.forecast(steps=len(future), X=future, quantiles=list(GRID))
+    assert len(result) == len(future) * len(GRID)
+
+
+def test_deterministic():
+    y, X, future = _data()
+    first = ForecastQuantileRegression(steps=2, quantiles=GRID).fit(y, X=X)
+    second = ForecastQuantileRegression(steps=2, quantiles=GRID).fit(y, X=X)
+
+    pd.testing.assert_frame_equal(
+        first.forecast(steps=2, X=future, quantiles=list(GRID)),
+        second.forecast(steps=2, X=future, quantiles=list(GRID)),
+    )
+
+
+def test_unknown_estimator_raises():
+    with pytest.raises(ValueError, match="Unknown estimator"):
+        ForecastQuantileRegression(steps=1, estimator="bayesian")
+    with pytest.raises(ValueError, match="bogus"):
+        ForecastQuantileRegression(steps=1, estimator_options={"bogus": 1})
+
+
+def test_invalid_crossing_raises():
+    with pytest.raises(ValueError, match="crossing"):
+        ForecastQuantileRegression(steps=1, crossing="ignore")
+
+
+def test_invalid_quantile_grid_raises():
+    with pytest.raises(ValueError):
+        ForecastQuantileRegression(steps=1, quantiles=(0.1, 1.0))
+
+
+def test_direct_default_requires_steps():
+    with pytest.raises(ValueError, match="steps"):
+        ForecastQuantileRegression()
+
+
+def test_quantile_fits_terms_and_shapes():
+    y, X, _ = _sample()
+    model = ForecastQuantileRegression(steps=2, quantiles=GRID).fit(y, X=X)
+
+    assert sorted(model.quantile_fits_) == [0, 1, 2]
+    for fit in model.quantile_fits_.values():
+        assert fit.coefficients.shape == (3, len(GRID))
+        assert fit.terms == ("Intercept", "x1", "x2")
+        assert fit.quantiles == GRID
+
+    recursive = ForecastQuantileRegression(
+        forecast_strategy="recursive", quantiles=GRID
+    ).fit(y, X=X)
+    assert list(recursive.quantile_fits_) == [0]
+    np.testing.assert_array_equal(
+        np.ravel(recursive.beta_), recursive.quantile_fits_[0].coefficients_for(0.5)
+    )
+
+
+def test_matches_kernel_on_same_design():
+    y, X, _ = _sample()
+    steps = 2
+    model = ForecastQuantileRegression(steps=steps, quantiles=GRID).fit(y, X=X)
+
+    design = _design(model)
+    target = model.y.to_numpy(float).ravel()
+    n = len(target)
+    for h in range(steps + 1):
+        expected = FrequentistQuantileEstimator().fit(target[h:], design[: n - h], GRID)
+        np.testing.assert_allclose(
+            model.quantile_fits_[h].coefficients, expected.coefficients, atol=1e-8
+        )
+
+
+def test_custom_estimator_instance_is_used():
+    class Recording(FrequentistQuantileEstimator):
+        calls = 0
+
+        def fit(self, y, X, quantiles, terms=None):
+            Recording.calls += 1
+            return super().fit(y, X, quantiles, terms=terms)
+
+    y, X, _ = _data()
+    estimator = Recording()
+    model = ForecastQuantileRegression(steps=2, quantiles=GRID, estimator=estimator)
+    model.fit(y, X=X)
+
+    assert isinstance(model.estimator, Recording)
+    assert Recording.calls == 3
+
+
+def test_scale_option():
+    y, X, future = _data()
+    unscaled = ForecastQuantileRegression(
+        forecast_strategy="recursive", quantiles=GRID
+    ).fit(y, X=X)
+    big = X.assign(x=1000.0 * X["x"])
+    scaled = ForecastQuantileRegression(
+        forecast_strategy="recursive", quantiles=GRID, scale=True
+    ).fit(1000.0 * y, X=big)
+
+    # Quantile regression is equivariant, so coefficients come back in raw units.
+    units = np.array([[1000.0], [1.0], [1000.0]])
+    expected = unscaled.quantile_fits_[0].coefficients * units
+    np.testing.assert_allclose(
+        scaled.quantile_fits_[0].coefficients, expected, rtol=1e-6, atol=1e-6
+    )
+    np.testing.assert_allclose(
+        np.ravel(scaled.beta_), scaled.quantile_fits_[0].coefficients_for(0.5)
+    )
+    result = scaled.forecast(
+        steps=len(future), X=future.assign(x=1000.0 * future["x"]), quantiles=[0.5]
+    )
+    point = unscaled.forecast(steps=len(future), X=future)
+    np.testing.assert_allclose(
+        result["value"], 1000.0 * point["value"], rtol=1e-6, atol=1e-6
+    )
+
+
+def test_public_export():
+    assert "ForecastQuantileRegression" in rt.models.__all__
+    assert rt.models.ForecastQuantileRegression is ForecastQuantileRegression

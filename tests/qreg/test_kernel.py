@@ -118,6 +118,13 @@ def test_fit_linear_quantile_validates_inputs():
         fit_linear_quantile(y, X_bad, 0.5)
 
 
+def test_fit_linear_quantile_rejects_empty_data():
+    with pytest.raises(ValueError, match="observation"):
+        fit_linear_quantile(np.zeros(0), np.zeros((0, 2)), 0.5)
+    with pytest.raises(ValueError, match="column"):
+        fit_linear_quantile(np.zeros(3), np.zeros((3, 0)), 0.5)
+
+
 def test_rearrange_sorts_and_preserves_monotone_rows():
     values = np.array([[1.0, 2.0, 3.0], [3.0, 1.0, 2.0], [0.0, 0.0, 1.0]])
     rearranged = rearrange_quantiles(values)
@@ -184,7 +191,7 @@ def test_validate_quantiles_near_duplicates_rejected():
 
 
 @pytest.mark.parametrize("tau", ["0.5", True, None, float("inf")])
-def test_tau_rejects_string(tau):
+def test_tau_rejects_invalid_types(tau):
     with pytest.raises(ValueError, match="tau must lie strictly between 0 and 1"):
         tick_loss(np.zeros(3), tau)
 

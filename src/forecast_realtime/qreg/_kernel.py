@@ -141,6 +141,10 @@ def _validate_data(y: np.ndarray, X: np.ndarray) -> tuple[np.ndarray, np.ndarray
     n = X.shape[0]
     if y.shape[0] != n:
         raise ValueError(f"y has {y.shape[0]} rows but X has {n} rows.")
+    if n == 0:
+        raise ValueError("At least one observation is required.")
+    if X.shape[1] == 0:
+        raise ValueError("X must have at least one column.")
     if not (np.isfinite(y).all() and np.isfinite(X).all()):
         raise ValueError("y and X must contain only finite values.")
     return y, X

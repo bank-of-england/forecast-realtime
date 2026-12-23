@@ -11,6 +11,7 @@ from ._kernel import (
     _build_lp,
     _solve_quantile_lp,
     _validate_data,
+    _validate_tau,
     validate_quantiles,
 )
 
@@ -51,15 +52,16 @@ class QuantileFit:
             If the quantiles are not sorted and distinct, or the shapes of
             ``coefficients``, ``terms`` and ``draws`` are inconsistent.
         """
-        quantiles = tuple(float(q) for q in self.quantiles)
         try:
-            valid = quantiles == validate_quantiles(quantiles)
-        except ValueError:
+            raw = tuple(self.quantiles)
+            quantiles = validate_quantiles(raw)
+            valid = raw == quantiles
+        except (TypeError, ValueError):
             valid = False
         if not valid:
             raise ValueError(
                 "quantiles must be sorted, distinct and strictly in (0, 1); "
-                f"got {quantiles}."
+                f"got {self.quantiles!r}."
             )
         object.__setattr__(self, "quantiles", quantiles)
 
@@ -106,8 +108,9 @@ class QuantileFit:
         Raises
         ------
         ValueError
-            If ``tau`` was not fitted.
+            If ``tau`` is invalid or was not fitted.
         """
+        tau = _validate_tau(tau)
         for j, q in enumerate(self.quantiles):
             if abs(q - tau) <= QUANTILE_TOLERANCE:
                 return self.coefficients[:, j]
