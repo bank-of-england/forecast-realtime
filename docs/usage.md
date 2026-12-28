@@ -230,11 +230,14 @@ include `date`, `variable`, `quantile`, `value`, `metric`, `source`,
 does not add point rows to `data.forecasts` or change rows already there.
 `decomp=True` is not supported with quantiles.
 
-Built-in density support is currently available for `ForecastOLS` and
-`ForecastBVAR`. Models without quantile support, including penalised
-regressions and tree models, reject the request.
-The package does not expose predictive draws, derive growth or level quantiles
-from marginal quantiles, or ingest these rows through `forecast-evaluation`.
+Built-in density support is currently available for `ForecastOLS`,
+`ForecastQuantileRegression`, `ForecastBVAR` and all six
+[foundation models](models.md#foundation-models). Models without quantile
+support, including penalised regressions and tree models, reject the request.
+The package does not expose predictive draws or derive growth or level
+quantiles from marginal quantiles. It does not ingest these rows into
+`forecast-evaluation` itself; pass `rt_model.quantiles` to
+`DensityForecastData` when the metric is `levels`, `pop` or `yoy`.
 
 ## News decomposition
 
