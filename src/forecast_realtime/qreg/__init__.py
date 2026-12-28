@@ -22,6 +22,8 @@ from ._kernel import (
     tick_loss,
     validate_quantiles,
 )
+from ._plotting import plot_coefficients
+from ._vintages import coefficients_by_vintage
 
 __all__ = [
     "DEFAULT_QUANTILES",
@@ -31,9 +33,11 @@ __all__ = [
     "QuantileFit",
     "apply_crossing_policy",
     "bootstrap_coefficients",
+    "coefficients_by_vintage",
     "fit_linear_quantile",
     "moving_block_indices",
     "pairs_indices",
+    "plot_coefficients",
     "rearrange_quantiles",
     "resolve_estimator",
     "summarise_intervals",

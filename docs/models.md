@@ -323,6 +323,43 @@ rt_model.forecast(
 quantiles = rt_model.quantiles
 ```
 
+#### Coefficients by vintage and plots
+
+`qreg.coefficients_by_vintage(model, data, vintages=None, fit_kwargs=None,
+**ci_kwargs)` refits a deep copy of an unfitted model on each vintage and
+stacks the `coefficients()` tables, with a leading `vintage_date` column.
+`data` maps each vintage date to that vintage's wide `y`, or to a `(y, X)`
+tuple; unlike `RealTimeModel`, the frames are used as given, so any trimming
+is up to the caller. `vintages` selects a subset (always returned in date
+order), `fit_kwargs` is passed to `fit` (for example `{"y_lags": 1}`) and the
+remaining keyword arguments go to `coefficients`. An integer `seed` is split
+with `np.random.SeedSequence(seed).spawn`, so the table is reproducible and
+each vintage draws its own bootstrap samples.
+
+`qreg.plot_coefficients(coefs, vintage=None, terms=None, horizons=None,
+quantiles=None)` draws a grid of panels, one row per term and one column per
+horizon, with $\tau$ on the x-axis. Each level has a dot at the estimate and a
+floating bar spanning its interval: red when the interval excludes zero, grey
+otherwise (no bar when the bounds are `NaN`). By default it plots the latest
+vintage, all terms, all levels and up to three evenly spaced horizons
+(including the first and last). It returns the figure and a 2-D array of axes.
+Matplotlib must be installed.
+
+```python
+from forecast_realtime import qreg
+
+# outturns: long table holding the single target variable "target"
+data = {
+    vintage: frame.pivot(index="date", columns="variable", values="value")
+    for vintage, frame in outturns.groupby("vintage_date")
+}
+model = rt.models.ForecastQuantileRegression(quantiles=(0.1, 0.5, 0.9), steps=2)
+coefs = qreg.coefficients_by_vintage(
+    model, data, fit_kwargs={"y_lags": 1}, ci="percentile", n_boot=200, seed=0
+)
+fig, axes = qreg.plot_coefficients(coefs, terms=["Intercept", "target_lag1"])
+```
+
 ### `ForecastBVAR`
 
 `ForecastBVAR` density forecasts require posterior draws. Keep
