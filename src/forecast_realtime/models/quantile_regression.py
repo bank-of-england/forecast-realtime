@@ -5,6 +5,7 @@ from collections.abc import Mapping, Sequence
 import numpy as np
 import pandas as pd
 
+from forecast_realtime._model_data import infer_frequency_from_dates
 from forecast_realtime.linear_regression import LinearRegression
 from forecast_realtime.qreg import (
     DEFAULT_QUANTILES,
@@ -12,11 +13,20 @@ from forecast_realtime.qreg import (
     QuantileEstimator,
     QuantileFit,
     apply_crossing_policy,
+    bootstrap_coefficients,
     resolve_estimator,
+    summarise_intervals,
     validate_quantiles,
+)
+from forecast_realtime.qreg._inference import (
+    _validate_bootstrap_options,
+    _validate_interval_options,
 )
 
 _CROSSING_POLICIES = ("rearrange", "error")
+# MTP convention: two years of observations per block.
+_DEFAULT_BLOCK_SIZES = {"Q": 8, "M": 24}
+_TABLE_COLUMNS = ["horizon", "quantile", "term", "estimate", "lower", "upper"]
 
 
 class ForecastQuantileRegression(LinearRegression):
@@ -121,6 +131,7 @@ class ForecastQuantileRegression(LinearRegression):
         self.estimator_options = estimator_options
         self.crossing = crossing
         self.quantile_fits_: dict[int, QuantileFit] = {}
+        self._quantile_designs_: dict[int, tuple[np.ndarray, np.ndarray]] = {}
 
     def _fit(self, y: pd.DataFrame, X: pd.DataFrame | None = None, **kwargs):
         intercept = ("Intercept",) if self.fit_intercept else ()
@@ -132,32 +143,36 @@ class ForecastQuantileRegression(LinearRegression):
             self._terms = None
         # LinearRegression calls _fit_reg once per horizon, in horizon order.
         self._horizon_fits = []
+        self._horizon_designs = []
         super()._fit(y, X, **kwargs)
         self.quantile_fits_ = dict(enumerate(self._horizon_fits))
-        del self._horizon_fits, self._terms
+        self._quantile_designs_ = dict(enumerate(self._horizon_designs))
+        del self._horizon_fits, self._horizon_designs, self._terms
         return self
+
+    def _estimate(self, y, X, quantiles, terms=None):
+        """Fit ``quantiles`` on ``(y, X)``, honouring ``scale``, in original units."""
+        if not self.scale:
+            return self.estimator.fit(y, X, quantiles, terms=terms)
+        x_scale = X.std(axis=0)
+        x_scale[x_scale == 0] = 1.0
+        y_scale = y.std() if y.std() > 0 else 1.0
+        fit = self.estimator.fit(y / y_scale, X / x_scale, quantiles, terms=terms)
+        units = y_scale / x_scale
+        return QuantileFit(
+            fit.coefficients * units[:, None],
+            fit.quantiles,
+            terms=fit.terms,
+            draws=None if fit.draws is None else fit.draws * units[None, :, None],
+        )
 
     def _fit_reg(self, y, X):
         """Fit every level on one horizon's design and return the median."""
         y = np.asarray(y, dtype=float).ravel()
         X = np.asarray(X, dtype=float)
-        if self.scale:
-            x_scale = X.std(axis=0)
-            x_scale[x_scale == 0] = 1.0
-            y_scale = y.std() if y.std() > 0 else 1.0
-            fit = self.estimator.fit(
-                y / y_scale, X / x_scale, self.quantiles, terms=self._terms
-            )
-            units = y_scale / x_scale
-            fit = QuantileFit(
-                fit.coefficients * units[:, None],
-                fit.quantiles,
-                terms=fit.terms,
-                draws=None if fit.draws is None else fit.draws * units[None, :, None],
-            )
-        else:
-            fit = self.estimator.fit(y, X, self.quantiles, terms=self._terms)
+        fit = self._estimate(y, X, self.quantiles, terms=self._terms)
         self._horizon_fits.append(fit)
+        self._horizon_designs.append((y.copy(), X.copy()))
         return np.array(fit.coefficients_for(0.5)).reshape(-1, 1)
 
     def _fit_partialled(self, y, X_design, unpen_idx, pen_idx):
@@ -170,6 +185,138 @@ class ForecastQuantileRegression(LinearRegression):
 
     def _rescale_beta_X(self, beta):
         return beta
+
+    def coefficients(
+        self,
+        ci: str | None = None,
+        method: str = "block",
+        n_boot: int = 1000,
+        block_size: int | None = None,
+        level: float = 0.68,
+        seed: int | np.random.SeedSequence | None = None,
+    ) -> pd.DataFrame:
+        """Return the fitted coefficients, optionally with bootstrap intervals.
+
+        Rows are ordered by horizon (the keys of ``quantile_fits_``: 0 to
+        ``steps`` for the direct strategy, 0 for recursive), then quantile
+        ascending, then term in design order (``Intercept`` first when fitted).
+        The intervals are for the coefficients, not for predictive quantiles.
+
+        Each horizon is bootstrapped on its own stored design and refitted
+        with the model's estimator and scaling. Per-horizon streams come from
+        ``np.random.SeedSequence(seed).spawn``, so a given seed reproduces the
+        table and horizons are independent. The pairs and wild schemes treat
+        the design as fixed: with target lags among the regressors they are not
+        regenerated recursively (the MATRX autoregressive wild bootstrap is not
+        ported), so those intervals assume exogenous regressors. Intervals for
+        impulse dummies are unreliable, because resamples can omit the dummy's
+        only nonzero row. Each replicate solves one LP per level and horizon,
+        so the defaults can take a while on large grids.
+
+        Parameters
+        ----------
+        ci : str | None
+            ``None`` (default) returns NaN bounds without any bootstrapping;
+            ``"normal"`` or ``"percentile"`` selects the interval type.
+        method : str
+            Bootstrap scheme: ``"block"`` (default, overlapping moving blocks),
+            ``"pairs"`` or ``"wild"``.
+        n_boot : int
+            Number of bootstrap replicates, at least 2. Default is 1000.
+        block_size : int | None
+            Block length for ``method="block"`` only. Default None uses 8 for
+            quarterly and 24 for monthly targets.
+        level : float
+            Interval coverage strictly in (0, 1). Default is 0.68.
+        seed : int | np.random.SeedSequence | None
+            Non-negative seed for reproducible intervals. Default None.
+
+        Returns
+        -------
+        pd.DataFrame
+            Columns ``horizon, quantile, term, estimate, lower, upper``.
+
+        Raises
+        ------
+        AttributeError
+            If the model has not been fitted.
+        ValueError
+            If an option is invalid, the default block size cannot be inferred,
+            or ``block_size`` exceeds a horizon's sample size.
+        NotImplementedError
+            If intervals are requested for an estimator that returns draws.
+        """
+        if not self.quantile_fits_:
+            raise AttributeError("Model has not been fitted yet; call fit() first.")
+        _validate_interval_options("normal" if ci is None else ci, level)
+        # A default block size is resolved later, only if intervals are wanted.
+        deferred = method == "block" and block_size is None
+        _validate_bootstrap_options(method, n_boot, 1 if deferred else block_size, seed)
+
+        horizons = sorted(self.quantile_fits_)
+        bounds = {}
+        if ci is not None:
+            if any(self.quantile_fits_[h].draws is not None for h in horizons):
+                raise NotImplementedError("Bootstrap intervals need a point estimator.")
+            if method == "block" and block_size is None:
+                block_size = self._default_block_size()
+            if method == "block":
+                for h in horizons:
+                    n = len(self._quantile_designs_[h][0])
+                    if block_size > n:
+                        raise ValueError(
+                            f"block_size={block_size} exceeds the n={n} "
+                            f"observations at horizon {h}; pass a smaller block_size."
+                        )
+            if not isinstance(seed, np.random.SeedSequence):
+                seed = np.random.SeedSequence(seed)
+            streams = seed.spawn(len(horizons))
+            for h, stream in zip(horizons, streams, strict=True):
+                fit = self.quantile_fits_[h]
+                y, X = self._quantile_designs_[h]
+                draws = bootstrap_coefficients(
+                    y,
+                    X,
+                    fit.quantiles,
+                    self._estimate,
+                    method=method,
+                    n_boot=n_boot,
+                    block_size=block_size,
+                    seed=stream,
+                )
+                bounds[h] = summarise_intervals(
+                    fit.coefficients, draws, ci=ci, level=level
+                )
+
+        frames = []
+        for h in horizons:
+            fit = self.quantile_fits_[h]
+            K, Q = fit.coefficients.shape
+            terms = fit.terms or tuple(f"x{k}" for k in range(K))
+            lower, upper = bounds.get(h, (np.full((K, Q), np.nan),) * 2)
+            frames.append(
+                pd.DataFrame(
+                    {
+                        "horizon": np.full(K * Q, h, dtype=np.int64),
+                        "quantile": np.repeat(np.asarray(fit.quantiles, float), K),
+                        "term": pd.Series(np.tile(terms, Q), dtype=object),
+                        "estimate": fit.coefficients.T.ravel(),
+                        "lower": np.asarray(lower, float).T.ravel(),
+                        "upper": np.asarray(upper, float).T.ravel(),
+                    }
+                )
+            )
+        return pd.concat(frames, ignore_index=True)[_TABLE_COLUMNS]
+
+    def _default_block_size(self) -> int:
+        try:
+            frequency = infer_frequency_from_dates(self.y.index, "the fitted target")
+        except ValueError as error:
+            raise ValueError(
+                "Cannot infer a default block_size from the target dates; pass "
+                "block_size explicitly."
+            ) from error
+        return _DEFAULT_BLOCK_SIZES[frequency]
 
     def _forecast(
         self, steps=None, X=None, y=None, forecast_origin=None, quantiles=None, **kwargs

@@ -1,10 +1,17 @@
-"""Linear quantile regression: tick loss, primal LP, rearrangement and estimators."""
+"""Linear quantile regression: tick loss, LP, rearrangement, estimators, bootstrap."""
 
 from ._estimators import (
     FrequentistQuantileEstimator,
     QuantileEstimator,
     QuantileFit,
     resolve_estimator,
+)
+from ._inference import (
+    bootstrap_coefficients,
+    moving_block_indices,
+    pairs_indices,
+    summarise_intervals,
+    wild_bootstrap_responses,
 )
 from ._kernel import (
     DEFAULT_QUANTILES,
@@ -23,9 +30,14 @@ __all__ = [
     "QuantileEstimator",
     "QuantileFit",
     "apply_crossing_policy",
+    "bootstrap_coefficients",
     "fit_linear_quantile",
+    "moving_block_indices",
+    "pairs_indices",
     "rearrange_quantiles",
     "resolve_estimator",
+    "summarise_intervals",
     "tick_loss",
     "validate_quantiles",
+    "wild_bootstrap_responses",
 ]

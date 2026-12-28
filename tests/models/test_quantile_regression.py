@@ -342,3 +342,190 @@ def test_scale_option():
 def test_public_export():
     assert "ForecastQuantileRegression" in rt.models.__all__
     assert rt.models.ForecastQuantileRegression is ForecastQuantileRegression
+
+
+CI_GRID = (0.25, 0.5, 0.75)
+TABLE_COLUMNS = ["horizon", "quantile", "term", "estimate", "lower", "upper"]
+
+
+def _ci_model(steps=1, **kwargs):
+    y, X, future = _data()
+    model = ForecastQuantileRegression(steps=steps, quantiles=CI_GRID, **kwargs)
+    return model.fit(y, X=X), future
+
+
+def test_coefficients_schema_and_terms():
+    model, _ = _ci_model(steps=2)
+
+    table = model.coefficients()
+
+    assert list(table.columns) == TABLE_COLUMNS
+    assert len(table) == 3 * len(CI_GRID) * 3
+    assert table["horizon"].dtype.kind == "i"
+    assert table["quantile"].dtype == float
+    for column in ("estimate", "lower", "upper"):
+        assert table[column].dtype == float
+    assert table["horizon"].drop_duplicates().tolist() == [0, 1, 2]
+    for h, group in table.groupby("horizon", sort=False):
+        fit = model.quantile_fits_[h]
+        assert group["quantile"].drop_duplicates().tolist() == list(fit.quantiles)
+        for j, (tau, block) in enumerate(group.groupby("quantile", sort=False)):
+            assert block["term"].tolist() == ["Intercept", "x", "z"]
+            assert tau == fit.quantiles[j]
+            np.testing.assert_array_equal(block["estimate"], fit.coefficients[:, j])
+
+
+def test_coefficients_terms_match_dummy_design():
+    y, X, _ = _data()
+    model = ForecastQuantileRegression(forecast_strategy="recursive", quantiles=GRID).fit(
+        y, X=X, dummies={"event": y.index[4]}
+    )
+
+    table = model.coefficients()
+
+    assert table["horizon"].unique().tolist() == [0]
+    assert table["term"].iloc[:4].tolist() == ["Intercept", "x", "z", "event"]
+
+
+def test_coefficients_ci_none_has_nan_bounds(monkeypatch):
+    model, _ = _ci_model()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("bootstrap must not run when ci=None")
+
+    monkeypatch.setattr(
+        "forecast_realtime.models.quantile_regression.bootstrap_coefficients", forbidden
+    )
+    table = model.coefficients()
+
+    assert table["lower"].isna().all()
+    assert table["upper"].isna().all()
+
+
+@pytest.mark.parametrize("ci", ["normal", "percentile"])
+def test_coefficients_ci_contains_estimate_typically(ci):
+    model, _ = _ci_model()
+
+    # Short blocks: with n=41, the default 24 leaves few distinct resamples.
+    table = model.coefficients(ci=ci, n_boot=50, block_size=4, seed=0)
+
+    assert np.isfinite(table[["lower", "upper"]].to_numpy()).all()
+    inside = (table["lower"] <= table["estimate"]) & (table["estimate"] <= table["upper"])
+    assert inside.mean() >= 0.9
+    assert (table["lower"] <= table["upper"]).all()
+
+
+def test_coefficients_reproducible_with_seed():
+    model, future = _ci_model()
+    before = model.forecast(steps=1, X=future, quantiles=list(CI_GRID))
+    fits = {h: fit.coefficients.copy() for h, fit in model.quantile_fits_.items()}
+
+    first = model.coefficients(ci="normal", method="pairs", n_boot=20, seed=7)
+    second = model.coefficients(ci="normal", method="pairs", n_boot=20, seed=7)
+    other = model.coefficients(ci="normal", method="pairs", n_boot=20, seed=8)
+
+    pd.testing.assert_frame_equal(first, second)
+    assert not np.allclose(first["lower"], other["lower"])
+    from_sequence = model.coefficients(
+        ci="normal", method="pairs", n_boot=20, seed=np.random.SeedSequence(7)
+    )
+    pd.testing.assert_frame_equal(first, from_sequence)
+    pd.testing.assert_frame_equal(
+        model.forecast(steps=1, X=future, quantiles=list(CI_GRID)), before
+    )
+    for h, coefficients in fits.items():
+        np.testing.assert_array_equal(model.quantile_fits_[h].coefficients, coefficients)
+
+
+def test_coefficients_require_fit():
+    model = ForecastQuantileRegression(steps=1, quantiles=CI_GRID)
+    with pytest.raises(AttributeError, match="not been fitted"):
+        model.coefficients()
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        (dict(ci="basic"), "ci"),
+        (dict(ci="normal", method="jackknife"), "method"),
+        (dict(ci="normal", level=1.5), "level"),
+        (dict(ci="normal", n_boot=1), "n_boot"),
+        (dict(ci="normal", seed=True), "seed"),
+        (dict(ci="normal", method="pairs", block_size=4), "block_size"),
+        (dict(ci="normal", block_size=1000), r"block_size=1000.*n=41"),
+        (dict(method="jackknife"), "method"),
+    ],
+)
+def test_coefficients_invalid_options(kwargs, match):
+    model, _ = _ci_model()
+    with pytest.raises(ValueError, match=match):
+        model.coefficients(**kwargs)
+
+
+def test_coefficients_default_block_size_quarterly(monkeypatch):
+    import forecast_realtime.models.quantile_regression as module
+
+    index = pd.date_range("2000-03-31", periods=30, freq="QE")
+    rng = np.random.default_rng(0)
+    X = pd.DataFrame({"x": rng.normal(size=30)}, index=index)
+    y = pd.DataFrame({"target": 1.0 + X["x"] + rng.normal(size=30)}, index=index)
+    model = ForecastQuantileRegression(
+        forecast_strategy="recursive", quantiles=CI_GRID
+    ).fit(y, X=X)
+    seen = []
+    original = module.bootstrap_coefficients
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs["block_size"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(module, "bootstrap_coefficients", spy)
+    model.coefficients(ci="normal", n_boot=5, seed=0)
+
+    assert seen == [8]
+
+
+def test_coefficients_default_block_size_monthly(monkeypatch):
+    import forecast_realtime.models.quantile_regression as module
+
+    y, X, _ = _data()
+    model = ForecastQuantileRegression(
+        forecast_strategy="recursive", quantiles=CI_GRID
+    ).fit(y, X=X)
+    seen = []
+    original = module.bootstrap_coefficients
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs["block_size"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(module, "bootstrap_coefficients", spy)
+    model.coefficients(ci="normal", n_boot=5, seed=0)
+
+    assert seen == [24]
+
+
+def test_coefficients_wild_smoke():
+    model, _ = _ci_model()
+
+    table = model.coefficients(ci="percentile", method="wild", n_boot=20, seed=1)
+
+    assert np.isfinite(table[["lower", "upper"]].to_numpy()).all()
+    assert (table["lower"] <= table["upper"]).all()
+
+
+def test_coefficients_with_scale():
+    y, X, _ = _data()
+    plain = ForecastQuantileRegression(
+        forecast_strategy="recursive", quantiles=CI_GRID
+    ).fit(y, X=X)
+    scaled = ForecastQuantileRegression(
+        forecast_strategy="recursive", quantiles=CI_GRID, scale=True
+    ).fit(y, X=X)
+
+    table = scaled.coefficients(ci="normal", method="pairs", n_boot=20, seed=2)
+
+    assert np.isfinite(table[["lower", "upper"]].to_numpy()).all()
+    np.testing.assert_allclose(
+        table["estimate"], plain.coefficients()["estimate"], rtol=1e-6, atol=1e-6
+    )

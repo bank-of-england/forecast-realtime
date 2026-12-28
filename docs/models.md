@@ -278,6 +278,26 @@ with the HiGHS solver (see `forecast_realtime.qreg`).
   After fitting, `quantile_fits_[h]` is a `QuantileFit` for horizon `h` (key
   0 for the recursive strategy); its `.coefficients` matrix has one column
   per level.
+- **Coefficient table.** `model.coefficients()` returns one row per horizon,
+  level and term (`Intercept` first), with columns `horizon`, `quantile`,
+  `term`, `estimate`, `lower` and `upper`. With the default `ci=None` the
+  bounds are `NaN` and nothing is resampled. `ci="normal"` (estimate
+  $\pm z \cdot$ bootstrap s.d.) or `ci="percentile"` adds bootstrap intervals
+  for the coefficients, refitting each horizon's regression `n_boot` times
+  (default 1000) at coverage `level` (default 0.68):
+    - `method="block"` (default): overlapping moving-block bootstrap of the
+      $(y_t, x_t)$ rows, which keeps the serial correlation of overlapping
+      direct-horizon errors. `block_size` defaults to 8 for quarterly and 24
+      for monthly targets.
+    - `method="pairs"`: iid resampling of $(y_t, x_t)$ pairs.
+    - `method="wild"`: the Feng, He and Hu (2011) wild bootstrap, which keeps
+      the design fixed and perturbs absolute residuals with weights $-2\tau$
+      (probability $\tau$) or $2(1-\tau)$.
+
+    `seed` makes the intervals reproducible. The pairs and wild methods treat
+    the regressors as exogenous, so target lags are not regenerated. Intervals
+    for impulse dummies are unreliable, since resamples can omit their only
+    nonzero row.
 - **Downstream.** `rt_model.quantiles` can be passed as `forecasts_data` to
   `forecast_evaluation.DensityForecastData` when the metric is `levels`,
   `pop` or `yoy`.
