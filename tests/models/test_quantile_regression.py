@@ -1,5 +1,7 @@
 """Tests for the linear quantile regression model."""
 
+import warnings
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -145,6 +147,69 @@ def test_crossing_error_mode_raises():
 
     with pytest.raises(ValueError, match="not non-decreasing in quantile"):
         model.forecast(steps=len(future), X=future, quantiles=list(GRID))
+
+
+def test_rearranged_subset_matches_full_grid():
+    model, future = _crossing_model("rearrange")
+
+    with pytest.warns(UserWarning, match="Rearranged"):
+        full = _wide(model.forecast(steps=len(future), X=future, quantiles=list(GRID)))
+    for level in GRID:
+        with pytest.warns(UserWarning, match="Rearranged"):
+            alone = model.forecast(steps=len(future), X=future, quantiles=[level])
+        np.testing.assert_allclose(
+            alone["value"].to_numpy(), full[level].to_numpy(), atol=1e-12
+        )
+
+
+def test_rearranged_subset_review_example():
+    dates = pd.date_range("2020-01-31", periods=5, freq="ME")
+    X = pd.DataFrame({"x": [0, 0, 0, 1, 2]}, index=dates)
+    y = pd.DataFrame({"y": [-1, 0, 1, 0]}, index=dates[:4])
+    model = ForecastQuantileRegression(
+        quantiles=GRID, forecast_strategy="recursive", crossing="rearrange"
+    ).fit(y, X=X.iloc[:4])
+
+    def p10(levels):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            rows = model.forecast(steps=1, X=X.iloc[4:], quantiles=levels)
+        return rows.loc[rows["quantile"] == 0.1, "value"].item()
+
+    assert p10([0.1]) == p10(list(GRID))
+
+
+def test_error_policy_ignores_omitted_crossing_level():
+    model, future = _crossing_model("error")
+    rows = np.column_stack([np.ones(len(future)), future.to_numpy(float)])
+    raw = rows @ model.quantile_fits_[0].coefficients
+
+    result = model.forecast(steps=len(future), X=future, quantiles=[0.1])
+
+    np.testing.assert_allclose(result["value"].to_numpy(), raw[:, 0], atol=1e-12)
+    with pytest.raises(ValueError, match="not non-decreasing in quantile"):
+        model.forecast(steps=len(future), X=future, quantiles=[0.1, 0.9])
+
+
+def test_point_forecast_remains_raw_median():
+    y, X, future = _data()
+    model = ForecastQuantileRegression(
+        forecast_strategy="recursive", quantiles=GRID, crossing="rearrange"
+    ).fit(y, X=X)
+    fit = model.quantile_fits_[0]
+    shifted = fit.coefficients.copy()
+    shifted[0, 1] += 100.0  # push the median above the 0.9 level
+    model.quantile_fits_[0] = QuantileFit(shifted, fit.quantiles, terms=fit.terms)
+    rows = np.column_stack([np.ones(len(future)), future.to_numpy(float)])
+
+    point = model.forecast(steps=len(future), X=future)
+    with pytest.warns(UserWarning, match="Rearranged"):
+        median = model.forecast(steps=len(future), X=future, quantiles=[0.5])
+
+    np.testing.assert_allclose(point["value"].to_numpy(), rows @ np.ravel(model.beta_))
+    np.testing.assert_allclose(
+        median["value"].to_numpy(), rows @ fit.coefficients[:, 2], atol=1e-12
+    )
 
 
 def test_recursive_rejects_y_lags():
@@ -490,6 +555,7 @@ def test_coefficients_require_fit():
         (dict(ci="normal", seed=True), "seed"),
         (dict(ci="normal", method="pairs", block_size=4), "block_size"),
         (dict(ci="normal", block_size=1000), r"block_size=1000.*n=41"),
+        (dict(ci="normal", block_size=41), r"block_size=41.*n=41.*horizon 0"),
         (dict(method="jackknife"), "method"),
     ],
 )
@@ -540,6 +606,48 @@ def test_coefficients_default_block_size_monthly(monkeypatch):
     model.coefficients(ci="normal", n_boot=5, seed=0)
 
     assert seen == [24]
+
+
+def test_block_size_equal_to_n_rejected_names_horizon():
+    y, X, _ = _data(n_train=25)
+    model = ForecastQuantileRegression(steps=1, quantiles=CI_GRID).fit(y, X=X)
+
+    with pytest.raises(
+        ValueError, match=r"block_size=24.*n=24.*horizon 1.*smaller block_size"
+    ):
+        model.coefficients(ci="percentile", n_boot=5, seed=0)
+
+
+def test_default_block_size_uses_retained_quarter_ends(monkeypatch):
+    import forecast_realtime.models.quantile_regression as module
+
+    index = pd.date_range("2015-01-31", periods=60, freq="ME")
+    rng = np.random.default_rng(3)
+    position = index.month % 3
+    X = pd.DataFrame(
+        {
+            "x1": np.where(position != 1, rng.normal(size=60), np.nan),
+            "x2": np.where(position != 2, rng.normal(size=60), np.nan),
+        },
+        index=index,
+    )
+    y = pd.DataFrame({"target": rng.normal(size=60)}, index=index)
+    model = ForecastQuantileRegression(
+        forecast_strategy="recursive", quantiles=CI_GRID, drop_nans=True
+    ).fit(y, X=X)
+    seen = []
+    original = module.bootstrap_coefficients
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs["block_size"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(module, "bootstrap_coefficients", spy)
+    model.coefficients(ci="normal", n_boot=5, seed=0)
+
+    assert len(model.y) == 20
+    assert (model.y.index.month % 3 == 0).all()
+    assert seen == [8]
 
 
 def test_coefficients_wild_smoke():

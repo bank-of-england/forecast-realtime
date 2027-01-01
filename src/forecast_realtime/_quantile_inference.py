@@ -255,7 +255,7 @@ def bootstrap_coefficients(
     n_boot : int
         Number of replicates, at least 2. Default is 1000.
     block_size : int | None
-        Block length, required for ``"block"`` (between 1 and n) and not
+        Block length, required for ``"block"`` (between 1 and n - 1) and not
         allowed otherwise.
     seed : int | np.random.SeedSequence | None
         Seed for a local ``np.random.default_rng``. Default None (fresh entropy).
@@ -268,15 +268,16 @@ def bootstrap_coefficients(
     Raises
     ------
     ValueError
-        If an option is invalid or ``block_size`` exceeds n.
+        If an option is invalid or ``block_size`` is not smaller than n.
     """
     _validate_bootstrap_options(method, n_boot, block_size, seed)
     quantiles = validate_quantiles(quantiles)
     y, X = _validate_data(y, X)
     n, K = X.shape
-    if method == "block" and block_size > n:
+    if method == "block" and block_size >= n:
         raise ValueError(
-            f"block_size={block_size} exceeds the n={n} observations available."
+            f"block_size={block_size} must be smaller than the n={n} observations "
+            "available, or every resample repeats the original sample."
         )
     rng = np.random.default_rng(seed)
     draws = np.empty((n_boot, K, len(quantiles)))

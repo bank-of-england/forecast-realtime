@@ -149,6 +149,7 @@ def test_bootstrap_sd_comparable_to_statsmodels_se():
         dict(method="pairs", block_size=4),
         dict(method="block"),
         dict(method="block", block_size=0),
+        dict(method="block", block_size=80),
         dict(method="block", block_size=81),
     ],
 )

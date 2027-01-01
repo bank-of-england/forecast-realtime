@@ -265,9 +265,12 @@ with the HiGHS solver (see `forecast_realtime.models.quantile_regression`).
   subset of the fitted grid, otherwise a `ValueError` lists the fitted levels;
   `quantiles=True` requests 0.16, 0.5 and 0.84.
 - **Crossing.** Separately fitted quantiles can cross. By default
-  (`crossing="rearrange"`) crossing forecast quantiles are sorted and a
-  `UserWarning` is raised; `crossing="error"` raises instead. Coefficients are
-  never changed.
+  (`crossing="rearrange"`) the forecasts for the whole fitted grid are sorted
+  and a `UserWarning` is raised; the requested levels are then read from the
+  sorted grid, so a level's value does not depend on which other levels are
+  requested. `crossing="error"` raises instead, checking only the requested
+  levels: a crossing among levels that were not requested cannot make a
+  request fail. Coefficients are never changed.
 - **Point forecast.** The point forecast is the median fit. If crossing
   quantiles are rearranged, the reported 0.5 quantile can differ from it.
 - **Design.** Dummies are fitted jointly with the other regressors.
@@ -287,8 +290,13 @@ with the HiGHS solver (see `forecast_realtime.models.quantile_regression`).
   (default 1000) at coverage `level` (default 0.68):
     - `method="block"` (default): overlapping moving-block bootstrap of the
       $(y_t, x_t)$ rows, which keeps the serial correlation of overlapping
-      direct-horizon errors. `block_size` defaults to 8 for quarterly and 24
-      for monthly targets.
+      direct-horizon errors. `block_size` must be smaller than every
+      horizon's sample size, otherwise every resample would repeat the
+      original sample. It defaults to two years of rows, judged from the
+      spacing of the retained estimation dates rather than the target's
+      original frequency: 8 when they are quarterly spaced (for example a
+      monthly target whose predictors overlap only at quarter ends) and 24
+      when they are monthly spaced.
     - `method="pairs"`: iid resampling of $(y_t, x_t)$ pairs.
     - `method="wild"`: the Feng, He and Hu (2011) wild bootstrap, which keeps
       the design fixed and perturbs absolute residuals with weights $-2\tau$

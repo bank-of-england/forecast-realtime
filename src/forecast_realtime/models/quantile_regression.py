@@ -90,9 +90,11 @@ class ForecastQuantileRegression(LinearRegression):
     estimator_options : Mapping[str, object] | None
         Options for a named estimator, for example ``{"solver": "highs"}``.
     crossing : str
-        ``"rearrange"`` sorts forecast quantiles that cross, with a
-        ``UserWarning``; ``"error"`` raises instead. Coefficients are never
-        changed. Default is ``"rearrange"``.
+        ``"rearrange"`` sorts the forecasts for the full fitted grid when they
+        cross, with a ``UserWarning``, then returns the requested levels, so a
+        level does not depend on which others are requested. ``"error"``
+        raises if the requested levels cross. Coefficients are never changed.
+        Default is ``"rearrange"``.
     fit_intercept : bool
         Whether to include an intercept term. Default is True.
     forecast_strategy : str
@@ -257,8 +259,11 @@ class ForecastQuantileRegression(LinearRegression):
         n_boot : int
             Number of bootstrap replicates, at least 2. Default is 1000.
         block_size : int | None
-            Block length for ``method="block"`` only. Default None uses 8 for
-            quarterly and 24 for monthly targets.
+            Block length for ``method="block"`` only, smaller than every
+            horizon's sample size. Default None uses 8 when the retained
+            estimation dates are quarterly spaced and 24 when they are monthly
+            spaced (two years either way), whatever the target's original
+            frequency.
         level : float
             Interval coverage strictly in (0, 1). Default is 0.68.
         seed : int | np.random.SeedSequence | None
@@ -275,7 +280,7 @@ class ForecastQuantileRegression(LinearRegression):
             If the model has not been fitted.
         ValueError
             If an option is invalid, the default block size cannot be inferred,
-            or ``block_size`` exceeds a horizon's sample size.
+            or ``block_size`` is not smaller than a horizon's sample size.
         NotImplementedError
             If intervals are requested for an estimator that returns draws.
         """
@@ -296,10 +301,11 @@ class ForecastQuantileRegression(LinearRegression):
             if method == "block":
                 for h in horizons:
                     n = len(self._quantile_designs_[h][0])
-                    if block_size > n:
+                    if block_size >= n:
                         raise ValueError(
-                            f"block_size={block_size} exceeds the n={n} "
-                            f"observations at horizon {h}; pass a smaller block_size."
+                            f"block_size={block_size} must be smaller than the n={n} "
+                            f"observations at horizon {h}, or every resample repeats "
+                            "the original sample; pass a smaller block_size."
                         )
             if not isinstance(seed, np.random.SeedSequence):
                 seed = np.random.SeedSequence(seed)
@@ -381,16 +387,23 @@ class ForecastQuantileRegression(LinearRegression):
             return point
 
         rows = self._forecast_design(len(point), X, y, forecast_origin).to_numpy(float)
+        # Rearranging the full fitted grid keeps each level independent of the request.
+        levels = self.quantiles if self.crossing == "rearrange" else tuple(quantiles)
 
         def coefficients(h):
             fit = self.quantile_fits_[h]
-            return np.column_stack([fit.coefficients_for(q) for q in quantiles])
+            return np.column_stack([fit.coefficients_for(q) for q in levels])
 
         if direct:
             values = np.vstack([rows[:1] @ coefficients(h) for h in range(len(point))])
         else:
             values = rows @ coefficients(0)
         values = apply_crossing_policy(values, self.crossing)
+        columns = [
+            next(i for i, f in enumerate(levels) if abs(q - f) <= QUANTILE_TOLERANCE)
+            for q in quantiles
+        ]
+        values = values[:, columns]
         return pd.DataFrame(
             {
                 "date": np.repeat(point.index, len(quantiles)),
