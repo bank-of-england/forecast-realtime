@@ -6,22 +6,55 @@ import numpy as np
 import pandas as pd
 
 from forecast_realtime._model_data import infer_frequency_from_dates
-from forecast_realtime.linear_regression import LinearRegression
-from forecast_realtime.qreg import (
-    DEFAULT_QUANTILES,
-    QUANTILE_TOLERANCE,
+from forecast_realtime._quantile_estimators import (
+    FrequentistQuantileEstimator,
     QuantileEstimator,
     QuantileFit,
-    apply_crossing_policy,
-    bootstrap_coefficients,
     resolve_estimator,
-    summarise_intervals,
-    validate_quantiles,
 )
-from forecast_realtime.qreg._inference import (
+from forecast_realtime._quantile_inference import (
     _validate_bootstrap_options,
     _validate_interval_options,
+    bootstrap_coefficients,
+    moving_block_indices,
+    pairs_indices,
+    summarise_intervals,
+    wild_bootstrap_responses,
 )
+from forecast_realtime._quantile_kernel import (
+    DEFAULT_QUANTILES,
+    QUANTILE_TOLERANCE,
+    apply_crossing_policy,
+    fit_linear_quantile,
+    rearrange_quantiles,
+    tick_loss,
+    validate_quantiles,
+)
+from forecast_realtime._quantile_plotting import plot_coefficients
+from forecast_realtime._quantile_vintages import coefficients_by_vintage
+from forecast_realtime.linear_regression import LinearRegression
+
+__all__ = [
+    "DEFAULT_QUANTILES",
+    "ForecastQuantileRegression",
+    "FrequentistQuantileEstimator",
+    "QUANTILE_TOLERANCE",
+    "QuantileEstimator",
+    "QuantileFit",
+    "apply_crossing_policy",
+    "bootstrap_coefficients",
+    "coefficients_by_vintage",
+    "fit_linear_quantile",
+    "moving_block_indices",
+    "pairs_indices",
+    "plot_coefficients",
+    "rearrange_quantiles",
+    "resolve_estimator",
+    "summarise_intervals",
+    "tick_loss",
+    "validate_quantiles",
+    "wild_bootstrap_responses",
+]
 
 _CROSSING_POLICIES = ("rearrange", "error")
 # MTP convention: two years of observations per block.
@@ -34,7 +67,7 @@ class ForecastQuantileRegression(LinearRegression):
 
     Every level in ``quantiles`` is fitted on the same intercept-first design
     that ``ForecastOLS`` uses, by minimising the tick loss
-    :math:`\sum_i \rho_\tau(y_i - x_i'\beta)` (see ``forecast_realtime.qreg``).
+    :math:`\sum_i \rho_\tau(y_i - x_i'\beta)` (see ``fit_linear_quantile``).
     With ``forecast_strategy="direct"`` (the default, a local projection) each
     horizon :math:`h` regresses :math:`y_{t+h}` on :math:`x_t` separately. The
     point forecast is the median (0.5 is always fitted).

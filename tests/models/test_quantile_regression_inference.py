@@ -4,7 +4,8 @@ import numpy as np
 import pytest
 from scipy import stats
 
-from forecast_realtime.qreg import (
+from forecast_realtime._quantile_inference import _wild_weights
+from forecast_realtime.models.quantile_regression import (
     FrequentistQuantileEstimator,
     bootstrap_coefficients,
     moving_block_indices,
@@ -12,7 +13,6 @@ from forecast_realtime.qreg import (
     summarise_intervals,
     wild_bootstrap_responses,
 )
-from forecast_realtime.qreg._inference import _wild_weights
 
 FIT = FrequentistQuantileEstimator().fit
 

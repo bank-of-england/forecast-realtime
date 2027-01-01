@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pandas as pd
 
-from ._kernel import QUANTILE_TOLERANCE
+from ._quantile_kernel import QUANTILE_TOLERANCE
 
 if TYPE_CHECKING:
     from matplotlib.figure import Figure

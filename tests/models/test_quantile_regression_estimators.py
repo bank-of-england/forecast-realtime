@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from forecast_realtime.qreg import (
+from forecast_realtime.models.quantile_regression import (
     FrequentistQuantileEstimator,
     QuantileFit,
     fit_linear_quantile,

@@ -257,7 +257,7 @@ $$
 \quad \text{s.t.} \quad X\beta + u - v = y,\quad u, v \ge 0
 $$
 
-with the HiGHS solver (see `forecast_realtime.qreg`).
+with the HiGHS solver (see `forecast_realtime.models.quantile_regression`).
 
 - **Quantile grid.** The constructor's `quantiles` are the levels that are
   fitted. The default is 21 levels: 0.05 to 0.95 in steps of 0.05, plus 0.16
@@ -325,7 +325,7 @@ quantiles = rt_model.quantiles
 
 #### Coefficients by vintage and plots
 
-`qreg.coefficients_by_vintage(model, data, vintages=None, fit_kwargs=None,
+`coefficients_by_vintage(model, data, vintages=None, fit_kwargs=None,
 **ci_kwargs)` refits a deep copy of an unfitted model on each vintage and
 stacks the `coefficients()` tables, with a leading `vintage_date` column.
 `data` maps each vintage date to that vintage's wide `y`, or to a `(y, X)`
@@ -336,17 +336,22 @@ remaining keyword arguments go to `coefficients`. An integer `seed` is split
 with `np.random.SeedSequence(seed).spawn`, so the table is reproducible and
 each vintage draws its own bootstrap samples.
 
-`qreg.plot_coefficients(coefs, vintage=None, terms=None, horizons=None,
+`plot_coefficients(coefs, vintage=None, terms=None, horizons=None,
 quantiles=None)` draws a grid of panels, one row per term and one column per
 horizon, with $\tau$ on the x-axis. Each level has a dot at the estimate and a
 floating bar spanning its interval: red when the interval excludes zero, grey
 otherwise (no bar when the bounds are `NaN`). By default it plots the latest
 vintage, all terms, all levels and up to three evenly spaced horizons
 (including the first and last). It returns the figure and a 2-D array of axes.
-Matplotlib must be installed.
+Matplotlib must be installed. Both functions, and the lower-level helpers
+such as `fit_linear_quantile` and `bootstrap_coefficients`, are imported from
+`forecast_realtime.models.quantile_regression`.
 
 ```python
-from forecast_realtime import qreg
+from forecast_realtime.models.quantile_regression import (
+    coefficients_by_vintage,
+    plot_coefficients,
+)
 
 # outturns: long table holding the single target variable "target"
 data = {
@@ -354,10 +359,10 @@ data = {
     for vintage, frame in outturns.groupby("vintage_date")
 }
 model = rt.models.ForecastQuantileRegression(quantiles=(0.1, 0.5, 0.9), steps=2)
-coefs = qreg.coefficients_by_vintage(
+coefs = coefficients_by_vintage(
     model, data, fit_kwargs={"y_lags": 1}, ci="percentile", n_boot=200, seed=0
 )
-fig, axes = qreg.plot_coefficients(coefs, terms=["Intercept", "target_lag1"])
+fig, axes = plot_coefficients(coefs, terms=["Intercept", "target_lag1"])
 ```
 
 ### `ForecastBVAR`

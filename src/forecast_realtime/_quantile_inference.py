@@ -22,8 +22,8 @@ from collections.abc import Callable
 import numpy as np
 from scipy import stats
 
-from ._estimators import QuantileFit
-from ._kernel import _validate_data, _validate_tau, validate_quantiles
+from ._quantile_estimators import QuantileFit
+from ._quantile_kernel import _validate_data, _validate_tau, validate_quantiles
 
 BOOTSTRAP_METHODS: tuple[str, ...] = ("block", "pairs", "wild")
 INTERVAL_METHODS: tuple[str, ...] = ("normal", "percentile")

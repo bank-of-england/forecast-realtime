@@ -10,10 +10,12 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.colors import to_rgba  # noqa: E402
 
-from forecast_realtime.qreg import plot_coefficients  # noqa: E402
-from forecast_realtime.qreg._plotting import (  # noqa: E402
+from forecast_realtime._quantile_plotting import (  # noqa: E402
     HIGHLIGHT_COLOUR,
     NEUTRAL_COLOUR,
+)
+from forecast_realtime.models.quantile_regression import (  # noqa: E402
+    plot_coefficients,
 )
 
 GRID = (0.25, 0.5, 0.75)

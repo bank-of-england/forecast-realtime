@@ -5,7 +5,7 @@ import warnings
 import numpy as np
 import pytest
 
-from forecast_realtime.qreg import (
+from forecast_realtime.models.quantile_regression import (
     DEFAULT_QUANTILES,
     apply_crossing_policy,
     fit_linear_quantile,

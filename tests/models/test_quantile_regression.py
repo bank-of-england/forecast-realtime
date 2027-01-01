@@ -5,9 +5,9 @@ import pandas as pd
 import pytest
 
 import forecast_realtime as rt
-from forecast_realtime.models.quantile_regression import ForecastQuantileRegression
-from forecast_realtime.qreg import (
+from forecast_realtime.models.quantile_regression import (
     DEFAULT_QUANTILES,
+    ForecastQuantileRegression,
     FrequentistQuantileEstimator,
     QuantileFit,
 )
@@ -342,6 +342,43 @@ def test_scale_option():
 def test_public_export():
     assert "ForecastQuantileRegression" in rt.models.__all__
     assert rt.models.ForecastQuantileRegression is ForecastQuantileRegression
+
+
+QUANTILE_HELPERS = (
+    "DEFAULT_QUANTILES",
+    "FrequentistQuantileEstimator",
+    "QUANTILE_TOLERANCE",
+    "QuantileEstimator",
+    "QuantileFit",
+    "apply_crossing_policy",
+    "bootstrap_coefficients",
+    "coefficients_by_vintage",
+    "fit_linear_quantile",
+    "moving_block_indices",
+    "pairs_indices",
+    "plot_coefficients",
+    "rearrange_quantiles",
+    "resolve_estimator",
+    "summarise_intervals",
+    "tick_loss",
+    "validate_quantiles",
+    "wild_bootstrap_responses",
+)
+
+
+def test_public_quantile_helpers_importable_from_model_module():
+    import forecast_realtime.models.quantile_regression as module
+
+    for name in QUANTILE_HELPERS:
+        assert hasattr(module, name), name
+        assert name in module.__all__, name
+    assert "ForecastQuantileRegression" in module.__all__
+
+
+def test_qreg_subpackage_removed():
+    import importlib.util
+
+    assert importlib.util.find_spec("forecast_realtime.qreg") is None
 
 
 CI_GRID = (0.25, 0.5, 0.75)

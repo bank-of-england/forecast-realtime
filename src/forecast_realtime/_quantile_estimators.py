@@ -6,7 +6,7 @@ from typing import Protocol, runtime_checkable
 
 import numpy as np
 
-from ._kernel import (
+from ._quantile_kernel import (
     QUANTILE_TOLERANCE,
     _build_lp,
     _solve_quantile_lp,

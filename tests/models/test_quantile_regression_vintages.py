@@ -6,8 +6,10 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from forecast_realtime.models.quantile_regression import ForecastQuantileRegression
-from forecast_realtime.qreg import coefficients_by_vintage
+from forecast_realtime.models.quantile_regression import (
+    ForecastQuantileRegression,
+    coefficients_by_vintage,
+)
 
 GRID = (0.25, 0.5, 0.75)
 VINTAGES = pd.to_datetime(["2021-06-30", "2021-07-31", "2021-08-31"])
