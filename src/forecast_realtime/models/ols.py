@@ -36,7 +36,7 @@ class ForecastOLS(LinearRegression):
             return point
 
         direct = self.forecast_strategy == "direct"
-        if not direct and self._fitted_model_configuration.design.y_lags:
+        if not direct and self._retains_target_lags():
             raise ValueError("Recursive quantiles do not support target lags.")
         rows = self._forecast_design(len(point), X, y, forecast_origin).to_numpy(float)
         horizons = range(len(point)) if direct else [0]

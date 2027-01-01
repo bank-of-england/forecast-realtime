@@ -166,7 +166,7 @@ class LinearRegression(ForecastModel):
             ones = np.ones((n_rows, 1))
             X_design = np.column_stack([ones, X]).copy() if X is not None else ones
         else:
-            X_design = X.copy()
+            X_design = np.asarray(X, dtype=float).copy()
 
         self.N_regressors = X_design.shape[1]
 
@@ -237,6 +237,13 @@ class LinearRegression(ForecastModel):
         self.fitted_values_ = fitted_values.reindex(incoming_index)
 
         return self
+
+    def _retains_target_lags(self) -> bool:
+        """Whether any generated target lag survived into the fitted regressors."""
+        if self.X is None:
+            return False
+        generated = {f"{self.y_name}_lag{lag}" for lag in range(1, self.y_lags + 1)}
+        return not generated.isdisjoint(self.X.columns)
 
     def _forecast(
         self,

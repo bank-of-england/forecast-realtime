@@ -374,11 +374,7 @@ class ForecastQuantileRegression(LinearRegression):
                     f"{fitted}. Pass them to {type(self).__name__}(quantiles=...)."
                 )
         direct = self.forecast_strategy == "direct"
-        if (
-            quantiles is not None
-            and not direct
-            and self._fitted_model_configuration.design.y_lags
-        ):
+        if quantiles is not None and not direct and self._retains_target_lags():
             raise ValueError("Recursive quantiles do not support target lags.")
         point = super()._forecast(
             steps=steps, X=X, y=y, forecast_origin=forecast_origin, **kwargs

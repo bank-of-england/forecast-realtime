@@ -594,6 +594,75 @@ def test_ols_recursive_density_rejects_target_lags():
         model.forecast(steps=2, X=future, quantiles=[0.1, 0.9])
 
 
+_LINEAR_QUANTILE_MODELS = [
+    pytest.param(rt.models.ForecastOLS, {}, id="ols"),
+    pytest.param(
+        rt.models.ForecastQuantileRegression, {"quantiles": (0.1, 0.5, 0.9)}, id="qr"
+    ),
+]
+
+
+def _monthly_xy(n=40, n_future=2, seed=2):
+    index = pd.date_range("2015-01-31", periods=n + n_future, freq="ME")
+    rng = np.random.default_rng(seed)
+    X = pd.DataFrame({"x": rng.normal(size=n + n_future)}, index=index)
+    y = pd.DataFrame(
+        {"target": 1.0 + 2.0 * X["x"].iloc[:n] + rng.normal(size=n)}, index=index[:n]
+    )
+    return y, X.iloc[:n], X.iloc[n:]
+
+
+@pytest.mark.parametrize(("model_class", "model_kwargs"), _LINEAR_QUANTILE_MODELS)
+def test_recursive_quantiles_allowed_without_retained_target_lag(
+    model_class, model_kwargs
+):
+    y, X, future = _monthly_xy()
+    model = model_class(
+        forecast_strategy="recursive", formula="target ~ x", **model_kwargs
+    ).fit(y, X=X, y_lags=1)
+
+    assert "target_lag1" not in model.X.columns
+    result = model.forecast(steps=len(future), X=future, quantiles=[0.1, 0.9])
+    no_lags = model_class(forecast_strategy="recursive", **model_kwargs).fit(
+        y.loc[model.y.index], X=X.loc[model.y.index]
+    )
+    expected = no_lags.forecast(steps=len(future), X=future, quantiles=[0.1, 0.9])
+    pd.testing.assert_frame_equal(result, expected)
+
+
+@pytest.mark.parametrize(("model_class", "model_kwargs"), _LINEAR_QUANTILE_MODELS)
+def test_recursive_quantiles_reject_retained_target_lag(model_class, model_kwargs):
+    y, X, future = _monthly_xy()
+    model = model_class(
+        forecast_strategy="recursive", formula="target ~ x + target_lag1", **model_kwargs
+    ).fit(y, X=X, y_lags=1)
+
+    with pytest.raises(ValueError, match="Recursive quantiles do not support target"):
+        model.forecast(steps=len(future), X=future, quantiles=[0.1, 0.9])
+
+
+@pytest.mark.parametrize("strategy", ["recursive", "direct"])
+@pytest.mark.parametrize(("model_class", "model_kwargs"), _LINEAR_QUANTILE_MODELS)
+def test_no_intercept_fitted_values_match_design(model_class, model_kwargs, strategy):
+    y, X, _ = _monthly_xy()
+    steps = {"steps": 2} if strategy == "direct" else {}
+    model = model_class(
+        fit_intercept=False, forecast_strategy=strategy, **steps, **model_kwargs
+    ).fit(y, X=X)
+
+    beta = np.ravel(model.betas_[0] if strategy == "direct" else model.beta_)
+    assert beta.shape == (1,)
+    np.testing.assert_allclose(
+        model.fitted_values_.loc[model.X.index].to_numpy(),
+        model.X.to_numpy(float) @ beta,
+        atol=1e-10,
+    )
+    if model_class is rt.models.ForecastQuantileRegression:
+        fit = model.quantile_fits_[0]
+        assert fit.terms == ("x",)
+        np.testing.assert_array_equal(beta, fit.coefficients_for(0.5))
+
+
 @pytest.mark.parametrize(
     ("model_name", "model_kwargs"),
     [
