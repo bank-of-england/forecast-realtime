@@ -218,6 +218,9 @@ class ForecastQuantileRegression(LinearRegression):
         # Scaling happens per horizon inside _fit_reg, with the intercept kept.
         return X, y
 
+    def _apply_scale(self, X, y):
+        return X, y
+
     def _rescale_beta_X(self, beta):
         return beta
 

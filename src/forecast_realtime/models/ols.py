@@ -60,12 +60,16 @@ class ForecastOLS(LinearRegression):
         Matches R's ``predict.lm(interval="prediction")`` and statsmodels'
         ``obs_ci``, treating ``rows`` as known.
         """
-        n = len(self.y) - h
-        X = np.ones((n, 1)) if self.X is None else self.X.to_numpy(float)[:n]
-        if self.X is not None and self.fit_intercept:
-            X = np.column_stack([np.ones(n), X])
-        y = self.y.to_numpy(float).ravel()[h:]
         direct = self.forecast_strategy == "direct"
+        if direct:
+            X_h, y_h = self._direct_data_[h]
+        else:
+            X_h, y_h = self.X, self.y
+        n = len(y_h)
+        X = np.ones((n, 1)) if X_h is None else X_h.to_numpy(float)
+        if X_h is not None and self.fit_intercept:
+            X = np.column_stack([np.ones(n), X])
+        y = y_h.to_numpy(float).ravel()
         beta = np.ravel(self.betas_[h] if direct else self.beta_)
 
         df = n - np.linalg.matrix_rank(X)
