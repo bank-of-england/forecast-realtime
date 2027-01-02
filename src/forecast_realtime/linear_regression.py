@@ -131,8 +131,29 @@ class LinearRegression(ForecastModel):
                 "transformation, imputation, and aligning start dates; set "
                 "drop_nans=True to drop incomplete observations."
             )
+        # Direct fits pair X[t] with y[t+h] on this calendar before dropping rows.
+        self._estimation_calendar = (
+            y.reindex(panel.index),
+            X.reindex(panel.index) if X is not None else None,
+        )
         common_indices = panel.index[~panel.isna().any(axis=1)]
         return y.loc[common_indices], X.loc[common_indices] if X is not None else None
+
+    def _direct_horizon_data(self, y, X, h, calendar):
+        """Return origin regressors and the targets ``h`` calendar periods later."""
+        if calendar is None:
+            origins = None if X is None else X.iloc[: len(X) - h]
+            return origins, y.iloc[h:]
+        y_calendar, X_calendar = calendar
+        keep = y_calendar.shift(-h).notna().all(axis=1).to_numpy()
+        if X_calendar is not None:
+            keep = keep & X_calendar.notna().all(axis=1).to_numpy()
+        if not keep.any():
+            raise ValueError(
+                f"No complete pairs of regressors and target remain at horizon {h}."
+            )
+        origins = None if X_calendar is None else X_calendar.loc[keep]
+        return origins, y_calendar.iloc[np.flatnonzero(keep) + h]
 
     def _fit(self, y: pd.DataFrame, X: pd.DataFrame | None = None, **kwargs):
         """Fit OLS: y = Xβ + ε.
@@ -151,6 +172,13 @@ class LinearRegression(ForecastModel):
         """
         # Keep the estimation index for the fitted-values output.
         incoming_index = y.index
+        calendar = self.__dict__.pop("_estimation_calendar", None)
+        if calendar is not None and (
+            not y.index.isin(calendar[0].index).all()
+            or (calendar[1] is None) != (X is None)
+            or (X is not None and list(calendar[1].columns) != list(X.columns))
+        ):
+            calendar = None
         # TODO: Allow model-specific interpolation and support NumPy and pandas inputs.
 
         if X is not None:
@@ -166,7 +194,7 @@ class LinearRegression(ForecastModel):
             ones = np.ones((n_rows, 1))
             X_design = np.column_stack([ones, X]).copy() if X is not None else ones
         else:
-            X_design = X.copy()
+            X_design = np.asarray(X, dtype=float).copy()
 
         self.N_regressors = X_design.shape[1]
 
@@ -209,14 +237,31 @@ class LinearRegression(ForecastModel):
             # Fit a separate OLS model for each horizon
             self.betas_ = {}
             self.y_fits = {}
+            self._direct_data_ = {}
             for h in range(self.steps + 1):
-                y_h = y_in[h:]
-                X_h = X_design[:-h] if h > 0 else X_design
+                if h == 0:
+                    X_h, y_h = X_design, y_in
+                    self._direct_data_[h] = (X, y_ori)
+                else:
+                    X_raw, y_raw = self._direct_horizon_data(y_ori, X, h, calendar)
+                    self._direct_data_[h] = (X_raw, y_raw)
+                    n_h = len(y_raw)
+                    if X_raw is None:
+                        design_h = np.ones((n_h, 1))
+                    elif self.fit_intercept:
+                        design_h = np.column_stack([np.ones(n_h), X_raw])
+                    else:
+                        design_h = np.asarray(X_raw, dtype=float).copy()
+                    if exempt_idx:
+                        X_h = np.asarray(design_h, dtype=float)
+                        y_h = np.asarray(y_raw, dtype=float).reshape(-1, 1)
+                    else:
+                        X_h, y_h = self._apply_scale(design_h, y_raw)
                 if exempt_idx:
                     self.betas_[h] = self._fit_partialled(y_h, X_h, unpen_idx, pen_idx)
                 else:
                     self.betas_[h] = self._rescale_beta_X(self._fit_reg(y=y_h, X=X_h))
-                self.y_fits[h] = y_ori[h:]
+                self.y_fits[h] = self._direct_data_[h][1]
             self.y_fit = self.y_fits[0]
 
             # Horizon-0 fitted values: h=0 uses the full (unshifted) design
@@ -237,6 +282,13 @@ class LinearRegression(ForecastModel):
         self.fitted_values_ = fitted_values.reindex(incoming_index)
 
         return self
+
+    def _retains_target_lags(self) -> bool:
+        """Whether any generated target lag survived into the fitted regressors."""
+        if self.X is None:
+            return False
+        generated = {f"{self.y_name}_lag{lag}" for lag in range(1, self.y_lags + 1)}
+        return not generated.isdisjoint(self.X.columns)
 
     def _forecast(
         self,
@@ -665,6 +717,16 @@ class LinearRegression(ForecastModel):
         y_scaled = (y - self._y_mean) / self._y_std
 
         return X_scaled, y_scaled
+
+    def _apply_scale(self, X: np.ndarray, y):
+        """Scale another design and target with the parameters set by ``_scale``."""
+        if not self.scale:
+            return X, y
+        if y.ndim == 1:
+            y = y.reshape(-1, 1)
+        if self.fit_intercept:
+            X = X[:, 1:]
+        return (X - self._X_mean) / self._X_std, (y - self._y_mean) / self._y_std
 
     def _rescale_beta_X(self, beta: np.ndarray) -> np.ndarray:
         """Rescale beta fitted on scaled data back to original space.

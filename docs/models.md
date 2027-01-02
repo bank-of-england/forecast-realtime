@@ -11,6 +11,7 @@ Install the extra for the model you use, for example `pip install
 | Model | Description |
 |-------|-------------|
 | `ForecastOLS`, `ForecastRidge`, `ForecastLasso`, `ForecastElasticNet` | Linear models (shared `LinearRegression` base; support `scale`, recursive/direct strategy, `formula`) |
+| `ForecastQuantileRegression` | Linear quantile regression (shared `LinearRegression` base); one fit per horizon and quantile level, with the median as the point forecast |
 | `RandomForest`, `XGBoost` | Tree models (shared `TreeRegression` base; support `standardise`, `formula`, recursive/direct strategy) |
 | `ForecastBVAR` | Bayesian VAR with conditional forecasting |
 | `ForecastARp` | Independent univariate AR(p) per target with Student-t errors, lag chosen by BIC (`max_lag` 1 or 2); ignores `X` |
@@ -198,8 +199,8 @@ signatures.
 
 ## Density forecasts
 
-`ForecastOLS`, `ForecastBVAR` and all six [foundation models](#foundation-models)
-support quantile forecasts.
+`ForecastOLS`, `ForecastQuantileRegression`, `ForecastBVAR` and all six
+[foundation models](#foundation-models) support quantile forecasts.
 Penalised regressions (`ForecastRidge`, `ForecastLasso`, and
 `ForecastElasticNet`), `ForecastBridgeOLS`, `RandomForest`, and `XGBoost` do
 not support quantile forecasts.
@@ -231,6 +232,146 @@ Both forecast strategies are supported:
 
 Future regressor rows must be complete. Supplied or imputed regressor paths are
 treated as known and add no regressor uncertainty.
+
+### `ForecastQuantileRegression`
+
+Linear quantile regression models each quantile of the target directly. For
+level $\tau$ and horizon $h$:
+
+$$
+Q_{y_{t+h}}(\tau \mid x_t) = x_t^\top \beta_h(\tau)
+$$
+
+The default `forecast_strategy="direct"` fits one regression per horizon, of
+$y_{t+h}$ on the origin row $x_t$ (a local projection), so `steps` is
+required. `forecast_strategy="recursive"` fits one regression; as for
+`ForecastOLS`, recursive quantile forecasts do not support target lags.
+
+Each $\beta_h(\tau)$ minimises the tick (check) loss
+$\sum_t \rho_\tau(y_t - x_t^\top \beta)$, where
+$\rho_\tau(u) = u\,(\tau - \mathbb{1}[u < 0])$. This is solved exactly as
+the primal linear programme
+
+$$
+\min_{\beta,\,u,\,v}\; \tau\,\mathbf{1}^\top u + (1 - \tau)\,\mathbf{1}^\top v
+\quad \text{s.t.} \quad X\beta + u - v = y,\quad u, v \ge 0
+$$
+
+with the HiGHS solver (see `forecast_realtime.models.quantile_regression`).
+
+- **Quantile grid.** The constructor's `quantiles` are the levels that are
+  fitted. The default is 21 levels: 0.05 to 0.95 in steps of 0.05, plus 0.16
+  and 0.84. The median, 0.5, is always fitted. Forecast requests must be a
+  subset of the fitted grid, otherwise a `ValueError` lists the fitted levels;
+  `quantiles=True` requests 0.16, 0.5 and 0.84.
+- **Crossing.** Separately fitted quantiles can cross. By default
+  (`crossing="rearrange"`) the forecasts for the whole fitted grid are sorted
+  and a `UserWarning` is raised; the requested levels are then read from the
+  sorted grid, so a level's value does not depend on which other levels are
+  requested. `crossing="error"` raises instead, checking only the requested
+  levels: a crossing among levels that were not requested cannot make a
+  request fail. Coefficients are never changed.
+- **Point forecast.** The point forecast is the median fit. If crossing
+  quantiles are rearranged, the reported 0.5 quantile can differ from it.
+- **Design.** Dummies are fitted jointly with the other regressors.
+  `scale=True` only improves numerical conditioning: quantile regression is
+  equivariant, so coefficients are reported in original units.
+- **Estimator.** `estimator="frequentist"` (the default) is currently the
+  only registered estimator; the registry leaves room for a Bayesian one.
+  After fitting, `quantile_fits_[h]` is a `QuantileFit` for horizon `h` (key
+  0 for the recursive strategy); its `.coefficients` matrix has one column
+  per level.
+- **Coefficient table.** `model.coefficients()` returns one row per horizon,
+  level and term (`Intercept` first), with columns `horizon`, `quantile`,
+  `term`, `estimate`, `lower` and `upper`. With the default `ci=None` the
+  bounds are `NaN` and nothing is resampled. `ci="normal"` (estimate
+  $\pm z \cdot$ bootstrap s.d.) or `ci="percentile"` adds bootstrap intervals
+  for the coefficients, refitting each horizon's regression `n_boot` times
+  (default 1000) at coverage `level` (default 0.68):
+    - `method="block"` (default): overlapping moving-block bootstrap of the
+      $(y_t, x_t)$ rows, which keeps the serial correlation of overlapping
+      direct-horizon errors. `block_size` must be smaller than every
+      horizon's sample size, otherwise every resample would repeat the
+      original sample. It defaults to two years of rows, judged from the
+      spacing of the retained estimation dates rather than the target's
+      original frequency: 8 when they are quarterly spaced (for example a
+      monthly target whose predictors overlap only at quarter ends) and 24
+      when they are monthly spaced.
+    - `method="pairs"`: iid resampling of $(y_t, x_t)$ pairs.
+    - `method="wild"`: the Feng, He and Hu (2011) wild bootstrap, which keeps
+      the design fixed and perturbs absolute residuals with weights $-2\tau$
+      (probability $\tau$) or $2(1-\tau)$.
+
+    `seed` makes the intervals reproducible. The pairs and wild methods treat
+    the regressors as exogenous, so target lags are not regenerated. Intervals
+    for impulse dummies are unreliable, since resamples can omit their only
+    nonzero row.
+- **Downstream.** `rt_model.quantiles` can be passed as `forecasts_data` to
+  `forecast_evaluation.DensityForecastData` when the metric is `levels`,
+  `pop` or `yoy`.
+
+```python
+qreg = rt.models.ForecastQuantileRegression(
+    label="qreg",
+    quantiles=(0.05, 0.16, 0.5, 0.84, 0.95),
+    steps=2,
+)
+rt_model = rt.RealTimeModel(data=forecast_data, models=qreg)
+rt_model.forecast(
+    y_variables=["quarterly_1"],
+    X_variables=["quarterly_2"],
+    data_transformation={"quarterly_1": "pop", "quarterly_2": "pop"},
+    steps=2,
+    y_lags=1,
+    first_vintage="2024-01-31",
+    last_vintage="2024-06-30",
+    X_imputation="last",
+    quantiles=True,
+)
+quantiles = rt_model.quantiles
+```
+
+#### Coefficients by vintage and plots
+
+`coefficients_by_vintage(model, data, vintages=None, fit_kwargs=None,
+**ci_kwargs)` refits a deep copy of an unfitted model on each vintage and
+stacks the `coefficients()` tables, with a leading `vintage_date` column.
+`data` maps each vintage date to that vintage's wide `y`, or to a `(y, X)`
+tuple; unlike `RealTimeModel`, the frames are used as given, so any trimming
+is up to the caller. `vintages` selects a subset (always returned in date
+order), `fit_kwargs` is passed to `fit` (for example `{"y_lags": 1}`) and the
+remaining keyword arguments go to `coefficients`. An integer `seed` is split
+with `np.random.SeedSequence(seed).spawn`, so the table is reproducible and
+each vintage draws its own bootstrap samples.
+
+`plot_coefficients(coefs, vintage=None, terms=None, horizons=None,
+quantiles=None)` draws a grid of panels, one row per term and one column per
+horizon, with $\tau$ on the x-axis. Each level has a dot at the estimate and a
+floating bar spanning its interval: red when the interval excludes zero, grey
+otherwise (no bar when the bounds are `NaN`). By default it plots the latest
+vintage, all terms, all levels and up to three evenly spaced horizons
+(including the first and last). It returns the figure and a 2-D array of axes.
+Matplotlib must be installed. Both functions, and the lower-level helpers
+such as `fit_linear_quantile` and `bootstrap_coefficients`, are imported from
+`forecast_realtime.models.quantile_regression`.
+
+```python
+from forecast_realtime.models.quantile_regression import (
+    coefficients_by_vintage,
+    plot_coefficients,
+)
+
+# outturns: long table holding the single target variable "target"
+data = {
+    vintage: frame.pivot(index="date", columns="variable", values="value")
+    for vintage, frame in outturns.groupby("vintage_date")
+}
+model = rt.models.ForecastQuantileRegression(quantiles=(0.1, 0.5, 0.9), steps=2)
+coefs = coefficients_by_vintage(
+    model, data, fit_kwargs={"y_lags": 1}, ci="percentile", n_boot=200, seed=0
+)
+fig, axes = plot_coefficients(coefs, terms=["Intercept", "target_lag1"])
+```
 
 ### `ForecastBVAR`
 

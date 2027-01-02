@@ -47,6 +47,13 @@ needs more data. The number of horizons must be declared up front via `steps`:
 model = rt.models.ForecastOLS(forecast_strategy="direct", steps=8)
 ```
 
+For the linear models, each horizon pairs the features at `t` with the target
+exactly `h` periods later on the calendar. With `drop_nans=True`, a pair is
+kept whenever the features at `t` are complete and the target at `t+h` exists,
+so a missing observation never pairs `t` with a target more than `h` periods
+ahead. Gaps can leave longer horizons with fewer pairs; a horizon with none
+raises an error.
+
 |                    | Recursive                     | Direct                  |
 | ------------------ | ----------------------------- | ----------------------- |
 | Models estimated   | 1                             | one per horizon         |

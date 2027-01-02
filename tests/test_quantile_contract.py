@@ -594,6 +594,176 @@ def test_ols_recursive_density_rejects_target_lags():
         model.forecast(steps=2, X=future, quantiles=[0.1, 0.9])
 
 
+_LINEAR_QUANTILE_MODELS = [
+    pytest.param(rt.models.ForecastOLS, {}, id="ols"),
+    pytest.param(
+        rt.models.ForecastQuantileRegression, {"quantiles": (0.1, 0.5, 0.9)}, id="qr"
+    ),
+]
+
+
+def _monthly_xy(n=40, n_future=2, seed=2):
+    index = pd.date_range("2015-01-31", periods=n + n_future, freq="ME")
+    rng = np.random.default_rng(seed)
+    X = pd.DataFrame({"x": rng.normal(size=n + n_future)}, index=index)
+    y = pd.DataFrame(
+        {"target": 1.0 + 2.0 * X["x"].iloc[:n] + rng.normal(size=n)}, index=index[:n]
+    )
+    return y, X.iloc[:n], X.iloc[n:]
+
+
+@pytest.mark.parametrize(("model_class", "model_kwargs"), _LINEAR_QUANTILE_MODELS)
+def test_recursive_quantiles_allowed_without_retained_target_lag(
+    model_class, model_kwargs
+):
+    y, X, future = _monthly_xy()
+    model = model_class(
+        forecast_strategy="recursive", formula="target ~ x", **model_kwargs
+    ).fit(y, X=X, y_lags=1)
+
+    assert "target_lag1" not in model.X.columns
+    result = model.forecast(steps=len(future), X=future, quantiles=[0.1, 0.9])
+    no_lags = model_class(forecast_strategy="recursive", **model_kwargs).fit(
+        y.loc[model.y.index], X=X.loc[model.y.index]
+    )
+    expected = no_lags.forecast(steps=len(future), X=future, quantiles=[0.1, 0.9])
+    pd.testing.assert_frame_equal(result, expected)
+
+
+@pytest.mark.parametrize(("model_class", "model_kwargs"), _LINEAR_QUANTILE_MODELS)
+def test_recursive_quantiles_reject_retained_target_lag(model_class, model_kwargs):
+    y, X, future = _monthly_xy()
+    model = model_class(
+        forecast_strategy="recursive", formula="target ~ x + target_lag1", **model_kwargs
+    ).fit(y, X=X, y_lags=1)
+
+    with pytest.raises(ValueError, match="Recursive quantiles do not support target"):
+        model.forecast(steps=len(future), X=future, quantiles=[0.1, 0.9])
+
+
+@pytest.mark.parametrize("strategy", ["recursive", "direct"])
+@pytest.mark.parametrize(("model_class", "model_kwargs"), _LINEAR_QUANTILE_MODELS)
+def test_no_intercept_fitted_values_match_design(model_class, model_kwargs, strategy):
+    y, X, _ = _monthly_xy()
+    steps = {"steps": 2} if strategy == "direct" else {}
+    model = model_class(
+        fit_intercept=False, forecast_strategy=strategy, **steps, **model_kwargs
+    ).fit(y, X=X)
+
+    beta = np.ravel(model.betas_[0] if strategy == "direct" else model.beta_)
+    assert beta.shape == (1,)
+    np.testing.assert_allclose(
+        model.fitted_values_.loc[model.X.index].to_numpy(),
+        model.X.to_numpy(float) @ beta,
+        atol=1e-10,
+    )
+    if model_class is rt.models.ForecastQuantileRegression:
+        fit = model.quantile_fits_[0]
+        assert fit.terms == ("x",)
+        np.testing.assert_array_equal(beta, fit.coefficients_for(0.5))
+
+
+OCT, NOV, DEC = pd.to_datetime(["2020-10-31", "2020-11-30", "2020-12-31"])
+
+
+def _november_gap_data():
+    """Complete predictors, no target lags and only November's target missing."""
+    index = pd.date_range("2020-01-31", periods=24, freq="ME")
+    t = np.arange(24.0)
+    X = pd.DataFrame({"x": t}, index=index)
+    # The target's value identifies its date, so a mispaired horizon shows up.
+    y = pd.DataFrame({"target": 100.0 + t**2}, index=index)
+    y.loc[NOV, "target"] = np.nan
+    return y, X
+
+
+def _calendar_pairs(y, X, h):
+    pairs = pd.DataFrame({"x": X["x"], "target": y["target"].shift(-h)}).dropna()
+    design = np.column_stack([np.ones(len(pairs)), pairs["x"].to_numpy()])
+    return design, pairs["target"].to_numpy()
+
+
+@pytest.mark.parametrize(("model_class", "model_kwargs"), _LINEAR_QUANTILE_MODELS)
+def test_direct_pairs_respect_calendar_gap(model_class, model_kwargs):
+    y, X = _november_gap_data()
+    model = model_class(
+        forecast_strategy="direct", steps=2, drop_nans=True, **model_kwargs
+    ).fit(y, X=X)
+
+    X1, y1 = model._direct_data_[1]
+    assert OCT not in X1.index
+    assert y1.index[X1.index.get_loc(NOV)] == DEC
+    X2, y2 = model._direct_data_[2]
+    assert y2.index[X2.index.get_loc(OCT)] == DEC
+    for h in (1, 2):
+        X_h, y_h = model._direct_data_[h]
+        assert (y_h.index == X_h.index + pd.offsets.MonthEnd(h)).all()
+        design, target = _calendar_pairs(y, X, h)
+        if model_class is rt.models.ForecastOLS:
+            expected = np.linalg.lstsq(design, target, rcond=None)[0]
+            np.testing.assert_allclose(np.ravel(model.betas_[h]), expected, atol=1e-8)
+        else:
+            y_fit, X_fit = model._quantile_designs_[h]
+            np.testing.assert_array_equal(X_fit, design)
+            np.testing.assert_array_equal(y_fit, target)
+
+
+def test_scaled_direct_ols_uses_calendar_pairs():
+    y, X = _november_gap_data()
+    model = rt.models.ForecastOLS(
+        forecast_strategy="direct", steps=2, drop_nans=True, scale=True
+    ).fit(y, X=X)
+    # Every horizon reuses the horizon-0 scaling, fitted without an intercept.
+    x0, y0 = model.X["x"].to_numpy(), model.y["target"].to_numpy()
+    x_mean, x_std, y_mean, y_std = x0.mean(), x0.std(), y0.mean(), y0.std()
+
+    for h in (1, 2):
+        design, target = _calendar_pairs(y, X, h)
+        scaled_x = ((design[:, 1] - x_mean) / x_std).reshape(-1, 1)
+        slope = np.linalg.lstsq(scaled_x, (target - y_mean) / y_std, rcond=None)[0]
+        slope = y_std / x_std * slope.item()
+        expected = [y_mean - x_mean * slope, slope]
+        np.testing.assert_allclose(np.ravel(model.betas_[h]), expected, rtol=1e-8)
+
+
+def test_ols_interval_residuals_use_calendar_pairs():
+    y, X = _november_gap_data()
+    model = rt.models.ForecastOLS(forecast_strategy="direct", steps=2, drop_nans=True)
+    model.fit(y, X=X)
+    row = np.array([[1.0, 24.0]])
+
+    for h in (1, 2):
+        design, target = _calendar_pairs(y, X, h)
+        beta = np.linalg.lstsq(design, target, rcond=None)[0]
+        residuals = target - design @ beta
+        df = len(target) - 2
+        leverage = np.sum((row @ np.linalg.pinv(design)) ** 2, axis=1)
+        expected = np.sqrt(residuals @ residuals / df * (1 + leverage))
+
+        scale, dof = model._prediction_error(h, row)
+
+        np.testing.assert_allclose(scale, expected, rtol=1e-8)
+        np.testing.assert_array_equal(dof, [df])
+
+
+@pytest.mark.parametrize(("model_class", "model_kwargs"), _LINEAR_QUANTILE_MODELS)
+def test_no_gap_direct_fit_matches_positional_shift(model_class, model_kwargs):
+    y, X, _ = _monthly_xy()
+    model = model_class(forecast_strategy="direct", steps=3, **model_kwargs).fit(y, X=X)
+    design = np.column_stack([np.ones(len(X)), X["x"].to_numpy()])
+    target = y["target"].to_numpy()
+
+    for h in range(4):
+        X_h, y_h = design[: len(design) - h], target[h:]
+        if model_class is rt.models.ForecastOLS:
+            expected = np.linalg.lstsq(X_h, y_h, rcond=None)[0]
+            np.testing.assert_allclose(np.ravel(model.betas_[h]), expected, atol=1e-10)
+        else:
+            y_fit, X_fit = model._quantile_designs_[h]
+            np.testing.assert_array_equal(X_fit, X_h)
+            np.testing.assert_array_equal(y_fit, y_h)
+
+
 @pytest.mark.parametrize(
     ("model_name", "model_kwargs"),
     [
